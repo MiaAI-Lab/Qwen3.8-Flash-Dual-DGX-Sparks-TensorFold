@@ -1,0 +1,917 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qwen38-tp2 <qwen38-tp2@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:28:59 +0100
+Subject: [PATCH 08/10] feat(flashnext): .half GDN/attention multi-lane kernels
+ and batched MTP draws at TP=2 (rebased on v1.4.2)
+
+---
+ tools/test_flashnext_pdl.py                   |   4 +-
+ zig/kernels/cuda/flashnext_gdn_lanes.cuh      |  86 ++++++++--
+ .../flashnext/cuda_batch_gdn_lanes.zig        |  17 +-
+ .../flashnext/cuda_batch_gdn_lanes_test.zig   | 111 +++++++++---
+ .../families/flashnext/cuda_batch_kernels.zig |  64 ++++++-
+ .../families/flashnext/cuda_batch_lanes.zig   | 161 +++++++++++++++++-
+ zig/src/families/flashnext/cuda_glue.zig      |  32 ++--
+ .../families/flashnext/cuda_lanes_verify.zig  |   4 +-
+ .../flashnext/cuda_lanes_verify_test.zig      |   3 +-
+ .../cuda_mtp_nonfinite_more_test.zig          |  67 ++++++++
+ zig/src/families/flashnext/cuda_mtp_ops.zig   |   4 +-
+ zig/tests/cuda/contract_fn_attn_lanes.zig     |   6 +-
+ 12 files changed, 477 insertions(+), 82 deletions(-)
+
+diff --git a/tools/test_flashnext_pdl.py b/tools/test_flashnext_pdl.py
+index 2d5bf8183..338db7b9d 100644
+--- a/tools/test_flashnext_pdl.py
++++ b/tools/test_flashnext_pdl.py
+@@ -7,8 +7,8 @@ import unittest
+ from pdl_sass_diff import compare, TOUCHED
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+-COUNTS = {'flashnext_hc.cu': 17, 'flashnext_batch.cu': 18, 'flashnext_attn.cu': 23, 'route_rows.cu': 4, 'flashnext_hc_dense.cuh': 4, 'flashnext_gdn_lanes.cuh': 4, 'flashnext_gdn_tpr.cuh': 2, 'flashnext_gdn_fused.cuh': 2, 'flashnext_qsa_tile.cuh': 1, 'flashnext_attn_lanes.cuh': 7, 'flashnext_attn_raw.cuh': 1, 'flashnext_hc_upmix.cuh': 1}
+-MATH = {'flashnext_hc.cu': '279a555010a57709ffa82c72143704f6c6a8cb93b8777262640a9352321833a3', 'flashnext_batch.cu': '888258abe62a3c971f45e5dc349fb6187d8c9245216e776be3f5a260d3d87ba8', 'flashnext_attn.cu': 'd5518b490bc7d6bad67fd9f795f868d54fc4035ea481c541c40c6230765c7b30', 'route_rows.cu': 'f593d50c45990e9178f75ecf1f0592b9a0286f3c8f5a9db700901a1ac9799a18', 'flashnext_hc_dense.cuh': '1dccf47826d45b9dd7705692e336541823de14f2ec233f5e131793df04b4c949', 'flashnext_gdn_lanes.cuh': '65cd83cb64cf1b8455fdf6e65c0584741c99a0a647d565f8c642820f44fe46bc', 'flashnext_gdn_tpr.cuh': '9672a43214cd6c716574dc6dccc3939d4ba22760d5804fef473e1c3bece187ef', 'flashnext_gdn_fused.cuh': '49e08c303431ed440d9daa37fb2626f26bd380da4d933dc277e9dc9b3db240de', 'flashnext_qsa_tile.cuh': '021e3cb424a34bef75a756133ef3b4edfb6bbf770ff4b75842a667b763ec91ad', 'flashnext_attn_lanes.cuh': '808e71bb5a71fecc1fa1a786418c4565ca800dad7dd29490fd6f19fa9df7caac', 'flashnext_hc_upmix.cuh': 'e288fbbdc14eca2da3b81865fda859c3567a7bb40afd47eef3a705f9d0f6a7e5', 'flashnext_attn_raw.cuh': 'cfcf24d1255965e2576e861b793f67c8e17f7493a0355fa0c93ad7b228677cfb'}
++COUNTS = {'flashnext_hc.cu': 17, 'flashnext_batch.cu': 18, 'flashnext_attn.cu': 23, 'route_rows.cu': 4, 'flashnext_hc_dense.cuh': 4, 'flashnext_gdn_lanes.cuh': 8, 'flashnext_gdn_tpr.cuh': 2, 'flashnext_gdn_fused.cuh': 2, 'flashnext_qsa_tile.cuh': 1, 'flashnext_attn_lanes.cuh': 7, 'flashnext_attn_raw.cuh': 1, 'flashnext_hc_upmix.cuh': 1}
++MATH = {'flashnext_hc.cu': '279a555010a57709ffa82c72143704f6c6a8cb93b8777262640a9352321833a3', 'flashnext_batch.cu': '888258abe62a3c971f45e5dc349fb6187d8c9245216e776be3f5a260d3d87ba8', 'flashnext_attn.cu': 'd5518b490bc7d6bad67fd9f795f868d54fc4035ea481c541c40c6230765c7b30', 'route_rows.cu': 'f593d50c45990e9178f75ecf1f0592b9a0286f3c8f5a9db700901a1ac9799a18', 'flashnext_hc_dense.cuh': '1dccf47826d45b9dd7705692e336541823de14f2ec233f5e131793df04b4c949', 'flashnext_gdn_lanes.cuh': 'd78924354beb7e695da8913c77b0636d41a524b52f4f12a4231ec9ffb0f68b23', 'flashnext_gdn_tpr.cuh': '9672a43214cd6c716574dc6dccc3939d4ba22760d5804fef473e1c3bece187ef', 'flashnext_gdn_fused.cuh': '49e08c303431ed440d9daa37fb2626f26bd380da4d933dc277e9dc9b3db240de', 'flashnext_qsa_tile.cuh': '021e3cb424a34bef75a756133ef3b4edfb6bbf770ff4b75842a667b763ec91ad', 'flashnext_attn_lanes.cuh': '808e71bb5a71fecc1fa1a786418c4565ca800dad7dd29490fd6f19fa9df7caac', 'flashnext_hc_upmix.cuh': 'e288fbbdc14eca2da3b81865fda859c3567a7bb40afd47eef3a705f9d0f6a7e5', 'flashnext_attn_raw.cuh': 'cfcf24d1255965e2576e861b793f67c8e17f7493a0355fa0c93ad7b228677cfb'}
+ 
+ from pdl_early_loads import PLAIN
+ 
+diff --git a/zig/kernels/cuda/flashnext_gdn_lanes.cuh b/zig/kernels/cuda/flashnext_gdn_lanes.cuh
+index 2d5c73dcb..7372ab9de 100644
+--- a/zig/kernels/cuda/flashnext_gdn_lanes.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_lanes.cuh
+@@ -19,7 +19,8 @@ struct Lanes {
+ }  // namespace fn_lanes
+ 
+ // Each lane's rows and conv window into its keep (the lone pass's two copies), 16 bytes a thread.
+-extern "C" __global__ void fn_gdn_lanes_keep(const fn_lanes::Lanes t) { flashnext_pdl::enter();
++template <int NK, int NV>
++static __device__ __forceinline__ void gdn_lanes_keep(const fn_lanes::Lanes t) {
+     using namespace fn_gdn;
+     constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+     const fn_lanes::Lane& l = t.l[blockIdx.y];
+@@ -31,41 +32,98 @@ extern "C" __global__ void fn_gdn_lanes_keep(const fn_lanes::Lanes t) { flashnex
+     }
+ }
+ 
++extern "C" __global__ void fn_gdn_lanes_keep(const fn_lanes::Lanes t) { flashnext_pdl::enter();
++    gdn_lanes_keep<16, 48>(t);
++}
++
++extern "C" __global__ void fn_gdn_lanes_keep_h8(const fn_lanes::Lanes t) { flashnext_pdl::enter();
++    gdn_lanes_keep<8, 24>(t);
++}
++
+ // fn_gdn_front (or, with a log, fn_gdn_front_log) of every lane: grid (the widest lane's rows, NK + NV, lanes).
+-extern "C" __global__ void __launch_bounds__(256) fn_gdn_lanes_front(
++template <int NK, int NV>
++static __device__ __forceinline__ void gdn_lanes_front(
+         const __nv_bfloat16* cw, const float* a_log, const float* dt_bias,
+         float* qn, float* kn, float* v, float* gb, int log_rows,
+-        const fn_lanes::Lanes t) { flashnext_pdl::enter();
++        const fn_lanes::Lanes t) {
+     using namespace fn_gdn;
+     const fn_lanes::Lane& l = t.l[blockIdx.z];
+     if ((int)blockIdx.x >= l.rows) return;
+     float* q = qn + (size_t)l.row0 * NK * DK;
+-    if (l.log) {
+-        float* vl = l.log + (size_t)log_rows * NK * DK;
+-        gdn_front<NK, NV, true>(l.proj, l.conv, cw, a_log, dt_bias, q, l.log, vl, vl + (size_t)log_rows * NV * DV, l.ctl, log_rows);
++    if constexpr (NK == 16 && NV == 48) {
++        if (l.log) {
++            float* vl = l.log + (size_t)log_rows * NK * DK;
++            gdn_front<NK, NV, true>(l.proj, l.conv, cw, a_log, dt_bias, q, l.log, vl, vl + (size_t)log_rows * NV * DV, l.ctl, log_rows);
++            return;
++        }
+     } else {
+-        gdn_front<NK, NV, false>(l.proj, l.conv, cw, a_log, dt_bias, q, kn + (size_t)l.row0 * NK * DK, v + (size_t)l.row0 * NV * DV,
+-                         gb + (size_t)l.row0 * NV * 2, nullptr, 1);
++        (void)log_rows;
+     }
++    gdn_front<NK, NV, false>(l.proj, l.conv, cw, a_log, dt_bias, q, kn + (size_t)l.row0 * NK * DK, v + (size_t)l.row0 * NV * DV,
++                             gb + (size_t)l.row0 * NV * 2, nullptr, 1);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_gdn_lanes_front(
++        const __nv_bfloat16* cw, const float* a_log, const float* dt_bias,
++        float* qn, float* kn, float* v, float* gb, int log_rows,
++        const fn_lanes::Lanes t) { flashnext_pdl::enter();
++    gdn_lanes_front<16, 48>(cw, a_log, dt_bias, qn, kn, v, gb, log_rows, t);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_gdn_lanes_front_h8(
++        const __nv_bfloat16* cw, const float* a_log, const float* dt_bias,
++        float* qn, float* kn, float* v, float* gb, int log_rows,
++        const fn_lanes::Lanes t) { flashnext_pdl::enter();
++    gdn_lanes_front<8, 24>(cw, a_log, dt_bias, qn, kn, v, gb, log_rows, t);
+ }
+ 
+ // Every lane's chain (with a log fn_gdn_rows_late, else fn_gdn_rows_to or in place): grid (NV, DV / 16, lanes).
+-extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain(
++template <int NK, int NV>
++static __device__ __forceinline__ void gdn_lanes_chain(
+         const float* qn, const float* kn, const float* v, const float* gb,
+-        float* ys, int log_rows, int store_above, const fn_lanes::Lanes t) { flashnext_pdl::enter();
++        float* ys, int log_rows, int store_above, const fn_lanes::Lanes t) {
+     using namespace fn_gdn;
+     const fn_lanes::Lane& l = t.l[blockIdx.z];
+     const float* q = qn + (size_t)l.row0 * NK * DK;
+     float* y = ys + (size_t)l.row0 * NV * DV;
+-    if (l.log) gdn_rows_late(q, l.log, l.ctl, log_rows, store_above, l.state, l.state_out, l.rows, y);
+-    else gdn_rows<NK, NV>(q, kn + (size_t)l.row0 * NK * DK, v + (size_t)l.row0 * NV * DV, gb + (size_t)l.row0 * NV * 2, l.state,
+-                  l.state_out ? l.state_out : l.state, l.rows, y);
++    if constexpr (NK == 16 && NV == 48) {
++        if (l.log) {
++            gdn_rows_late(q, l.log, l.ctl, log_rows, store_above, l.state, l.state_out, l.rows, y);
++            return;
++        }
++    } else {
++        (void)log_rows;
++        (void)store_above;
++    }
++    gdn_rows<NK, NV>(q, kn + (size_t)l.row0 * NK * DK, v + (size_t)l.row0 * NV * DV, gb + (size_t)l.row0 * NV * 2, l.state,
++                     l.state_out ? l.state_out : l.state, l.rows, y);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain(
++        const float* qn, const float* kn, const float* v, const float* gb,
++        float* ys, int log_rows, int store_above, const fn_lanes::Lanes t) { flashnext_pdl::enter();
++    gdn_lanes_chain<16, 48>(qn, kn, v, gb, ys, log_rows, store_above, t);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain_h8(
++        const float* qn, const float* kn, const float* v, const float* gb,
++        float* ys, int log_rows, int store_above, const fn_lanes::Lanes t) { flashnext_pdl::enter();
++    gdn_lanes_chain<8, 24>(qn, kn, v, gb, ys, log_rows, store_above, t);
+ }
+ 
+ // Every lane's conv window moved on past its rows: grid (C / 256 rounded up, lanes).
+-extern "C" __global__ void fn_gdn_lanes_shift(const fn_lanes::Lanes t) { flashnext_pdl::enter();
++template <int NK, int NV>
++static __device__ __forceinline__ void gdn_lanes_shift(const fn_lanes::Lanes t) {
+     using namespace fn_gdn;
+     constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+     const fn_lanes::Lane& l = t.l[blockIdx.y];
+     shift_window(l.conv, l.proj, PW, l.rows, TAPS - 1, C);
+ }
++
++extern "C" __global__ void fn_gdn_lanes_shift(const fn_lanes::Lanes t) { flashnext_pdl::enter();
++    gdn_lanes_shift<16, 48>(t);
++}
++
++extern "C" __global__ void fn_gdn_lanes_shift_h8(const fn_lanes::Lanes t) { flashnext_pdl::enter();
++    gdn_lanes_shift<8, 24>(t);
++}
+diff --git a/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig b/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig
+index 11c72b3f0..1453a92db 100644
+--- a/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig
++++ b/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig
+@@ -29,9 +29,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             return @import("sys").environment.read(bool, "TF_FLASHNEXT_GDN_LANES", true) catch true;
+         }
+ 
+-        /// A shared pass's DeltaNet steps, one launch each; false: the caller loops.
++        /// A shared pass's DeltaNet steps, one launch each; false: the caller loops (off, one lane, many, unsupported heads).
+         pub fn once(self: anytype, lw: *const Layer, layer: usize, li: usize) !bool {
+-            if (!on() or self.lanes.len < 2 or self.lanes.len > gdn_lanes_max or self.m.collective != null or !lw.heads.eql(.full)) return false;
++            if (!on() or self.lanes.len < 2 or self.lanes.len > gdn_lanes_max or !(lw.heads.eql(.full) or lw.heads.eql(.half))) return false;
++            const gl = try self.k.gdnLanesSet(lw.heads);
++            const pw = lw.heads.projWidth();
+             const s = self.s;
+             var t: GdnLanes = .{ .n = @intCast(self.lanes.len) };
+             var row0: usize = 0;
+@@ -40,8 +42,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             for (self.lanes, t.l[0..self.lanes.len]) |l, *x| {
+                 if (l.rows >= 64) return false;
+                 const lk: LayerKeep = if (l.keep) |kp| kp.layers[layer] else .{};
++                if (lk.log != 0 and !lw.heads.eql(.full)) return false;
+                 if (lk.log != 0 and lk.state_out == 0) return error.UnexpectedTensor;
+-                const proj = s.proj + row0 * gdn.proj_width * 2;
++                const proj = s.proj + row0 * pw * 2;
+                 for ([_]u64{ proj, l.seq.conv[li].ptr, lk.proj, lk.hist }) |p| if (p % 16 != 0) return false;
+                 x.* = .{ .proj = proj, .conv = l.seq.conv[li].ptr, .state = l.seq.state[li].ptr, .state_out = lk.state_out, .log = lk.log, .ctl = lk.log_ctl, .keep_proj = lk.proj, .keep_hist = lk.hist, .row0 = @intCast(row0), .rows = @intCast(l.rows) };
+                 keeps = keeps or lk.proj != 0 or lk.hist != 0;
+@@ -52,7 +55,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             if (keeps) {
+                 var a: cuda.Args = .{};
+                 a.add(t);
+-                try cuda.launch.launch(self.k.lanes_keep, .{ .pdl = self.k.pdl, .grid = .{ .x = 64, .y = n }, .block = .{ .x = 256 } }, self.stream, &a);
++                try cuda.launch.launch(gl.keep, .{ .pdl = self.k.pdl, .grid = .{ .x = 64, .y = n }, .block = .{ .x = 256 } }, self.stream, &a);
+             }
+             var f: cuda.Args = .{};
+             f.add(lw.cw.ptr);
+@@ -64,7 +67,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             f.add(s.ggb);
+             f.add(cint(parts.late_rows));
+             f.add(t);
+-            try cuda.launch.launch(self.k.lanes_front, .{ .pdl = self.k.pdl, .grid = .{ .x = @intCast(widest), .y = gdn.nk + gdn.nv, .z = n }, .block = .{ .x = 256 } }, self.stream, &f);
++            try cuda.launch.launch(gl.front, .{ .pdl = self.k.pdl, .grid = .{ .x = @intCast(widest), .y = lw.heads.nk + lw.heads.nv, .z = n }, .block = .{ .x = 256 } }, self.stream, &f);
+             var c: cuda.Args = .{};
+             c.add(s.gq);
+             c.add(s.gk);
+@@ -74,10 +77,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             c.add(cint(parts.late_rows));
+             c.add(cint(parts.late_store));
+             c.add(t);
+-            try cuda.launch.launch(self.k.lanes_chain, .{ .pdl = self.k.pdl, .grid = .{ .x = gdn.nv, .y = gdn.dv / 16, .z = n }, .block = .{ .x = 128 } }, self.stream, &c);
++            try cuda.launch.launch(gl.chain, .{ .pdl = self.k.pdl, .grid = .{ .x = lw.heads.nv, .y = gdn.dv / 16, .z = n }, .block = .{ .x = 128 } }, self.stream, &c);
+             var w: cuda.Args = .{};
+             w.add(t);
+-            try cuda.launch.launch(self.k.lanes_shift, .{ .pdl = self.k.pdl, .grid = .{ .x = @intCast((gdn.conv_dim + 255) / 256), .y = n }, .block = .{ .x = 256 } }, self.stream, &w);
++            try cuda.launch.launch(gl.shift, .{ .pdl = self.k.pdl, .grid = .{ .x = @intCast((lw.heads.convDim() + 255) / 256), .y = n }, .block = .{ .x = 256 } }, self.stream, &w);
+             return true;
+         }
+ 
+diff --git a/zig/src/families/flashnext/cuda_batch_gdn_lanes_test.zig b/zig/src/families/flashnext/cuda_batch_gdn_lanes_test.zig
+index 44829aaa1..2a6f6563b 100644
+--- a/zig/src/families/flashnext/cuda_batch_gdn_lanes_test.zig
++++ b/zig/src/families/flashnext/cuda_batch_gdn_lanes_test.zig
+@@ -9,28 +9,56 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         const env = @import("sys").env;
+         const parts = @import("cuda_batch_state.zig").NS(S);
+         const lanes = @import("cuda_batch_gdn_lanes.zig").NS(S);
++        const GdnLanes = @import("cuda_batch_kernels.zig").NS(S).GdnLanes;
++        const Heads = @import("cuda_heads.zig").NS(S).Heads;
+         const Layer = @import("cuda_prompt_load.zig").NS(S).Layer;
+ 
++        const LaunchRec = struct {
++            fn_id: usize = 0,
++            grid: [3]c_uint = .{ 0, 0, 0 },
++            block: [3]c_uint = .{ 0, 0, 0 },
++            table: lanes.GdnLanes = .{},
++        };
++
+         const Mock = struct {
+             var calls: usize = 0;
+-            fn launch(_: cuda.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
++            var recs: [8]LaunchRec = undefined;
++            fn launch(f: cuda.abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint, _: c_uint, _: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
++                if (calls < recs.len) {
++                    const id = @intFromPtr(f);
++                    const table_at: usize = switch (id % 0x10) {
++                        0, 3 => 0,
++                        1 => 8,
++                        2 => 7,
++                        else => unreachable,
++                    };
++                    recs[calls] = .{
++                        .fn_id = id,
++                        .grid = .{ gx, gy, gz },
++                        .block = .{ bx, by, bz },
++                        .table = @as(*const lanes.GdnLanes, @ptrCast(@alignCast(args.?[table_at].?))).*,
++                    };
++                }
+                 calls += 1;
+                 return 0;
+             }
+         };
+ 
+         const Scratch = struct { proj: u64, gq: u64 = 0x10000, gk: u64 = 0x20000, gv: u64 = 0x30000, ggb: u64 = 0x40000, ys: u64 = 0x50000 };
+-        const Kernels = struct { pdl: bool = false, lanes_keep: cuda.Function, lanes_front: cuda.Function, lanes_chain: cuda.Function, lanes_shift: cuda.Function };
+-        const Collective = struct { id: u32 = 0 };
++        const Kernels = struct {
++            pdl: bool = false,
++            gdn_lanes: GdnLanes,
++            gdn_lanes_h8: GdnLanes,
+ 
+-        /// What once() reads of a batch.Pass: lanes, projection rows, kernels, stream, model.
+-        const Pass = struct {
+-            lanes: []const parts.Lane,
+-            s: Scratch,
+-            k: Kernels,
+-            stream: cuda.Stream,
+-            m: struct { collective: ?*const Collective = null } = .{},
++            pub fn gdnLanesSet(k: *const @This(), h: Heads) error{RowShape}!*const GdnLanes {
++                if (h.eql(.full)) return &k.gdn_lanes;
++                if (h.eql(.half)) return &k.gdn_lanes_h8;
++                return error.RowShape;
++            }
+         };
++        const Collective = struct { id: u32 = 0 };
++        const Model = struct { collective: ?*const Collective = null };
++        const Pass = struct { lanes: []const parts.Lane, s: Scratch, k: Kernels, stream: cuda.Stream, m: Model = .{} };
+ 
+         var history: [2]i64 = .{ 0, 0 };
+ 
+@@ -48,9 +76,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             return out;
+         }
+ 
++        fn laneSet(d: *const cuda.Driver, base: usize) GdnLanes {
++            return .{
++                .keep = .{ .d = d, .handle = @ptrFromInt(base) },
++                .front = .{ .d = d, .handle = @ptrFromInt(base + 1) },
++                .chain = .{ .d = d, .handle = @ptrFromInt(base + 2) },
++                .shift = .{ .d = d, .handle = @ptrFromInt(base + 3) },
++            };
++        }
++
+         fn pass(d: *const cuda.Driver, ls: []const parts.Lane, proj: u64) Pass {
+-            const f: cuda.Function = .{ .d = d, .handle = @ptrFromInt(1) };
+-            return .{ .lanes = ls, .s = .{ .proj = proj }, .k = .{ .lanes_keep = f, .lanes_front = f, .lanes_chain = f, .lanes_shift = f }, .stream = .{ .d = d, .handle = null } };
++            return .{ .lanes = ls, .s = .{ .proj = proj }, .k = .{ .gdn_lanes = laneSet(d, 0x100), .gdn_lanes_h8 = laneSet(d, 0x200) }, .stream = .{ .d = d, .handle = null } };
+         }
+ 
+         /// once() on `p` answers `took` and launches `launches` kernels.
+@@ -75,11 +111,50 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             for ([_]usize{ 2, 3, lanes.gdn_lanes_max }) |n| {
+                 const p = pass(&d, round(&d, &conv, &state, ls[0..n], 9, null), 0x400000);
+                 try expectOnce(&p, &lw, true, 3); // front, chain, shift: nothing to keep
++                try t.expectEqual(@as(usize, 0x101), Mock.recs[0].fn_id);
++                try t.expectEqual(@as(usize, 0x102), Mock.recs[1].fn_id);
++                try t.expectEqual(@as(usize, 0x103), Mock.recs[2].fn_id);
++                try t.expectEqual([3]c_uint{ 9, 64, @intCast(n) }, Mock.recs[0].grid);
++                try t.expectEqual([3]c_uint{ 48, 8, @intCast(n) }, Mock.recs[1].grid);
++                try t.expectEqual([3]c_uint{ 40, @intCast(n), 1 }, Mock.recs[2].grid);
+             }
+             var keep: parts.Keep = .{};
+             keep.layers[0] = .{ .proj = 0x600000, .hist = 0x700000, .state_out = 0x800000 };
+             const kept = pass(&d, round(&d, &conv, &state, ls[0..2], 9, &keep), 0x400000);
+             try expectOnce(&kept, &lw, true, 4); // and the rollback copies
++            try t.expectEqual(@as(usize, 0x100), Mock.recs[0].fn_id);
++
++            // TP=2 (.half heads + collective): selects _h8 twins with NK=8, NV=24, proj_width=8240, conv_dim=5120
++            const collective: Collective = .{};
++            var half = lw;
++            half.heads = .half;
++            var tp = pass(&d, round(&d, &conv, &state, ls[0..2], 9, null), 0x400000);
++            tp.m.collective = &collective;
++            try expectOnce(&tp, &half, true, 3);
++            try t.expectEqual(@as(usize, 0x201), Mock.recs[0].fn_id);
++            try t.expectEqual(@as(usize, 0x202), Mock.recs[1].fn_id);
++            try t.expectEqual(@as(usize, 0x203), Mock.recs[2].fn_id);
++            try t.expectEqual([3]c_uint{ 9, 32, 2 }, Mock.recs[0].grid);
++            try t.expectEqual([3]c_uint{ 256, 1, 1 }, Mock.recs[0].block);
++            try t.expectEqual([3]c_uint{ 24, 8, 2 }, Mock.recs[1].grid);
++            try t.expectEqual([3]c_uint{ 128, 1, 1 }, Mock.recs[1].block);
++            try t.expectEqual([3]c_uint{ 20, 2, 1 }, Mock.recs[2].grid);
++            try t.expectEqual([3]c_uint{ 256, 1, 1 }, Mock.recs[2].block);
++            try t.expectEqual(@as(u64, 0x400000), Mock.recs[0].table.l[0].proj);
++            try t.expectEqual(@as(u64, 0x400000 + 9 * 8240 * 2), Mock.recs[0].table.l[1].proj);
++            try t.expectEqual(@as(c_int, 0), Mock.recs[0].table.l[0].row0);
++            try t.expectEqual(@as(c_int, 9), Mock.recs[0].table.l[1].row0);
++            try t.expectEqual(@as(c_int, 2), Mock.recs[0].table.n);
++
++            var tp_kept = pass(&d, round(&d, &conv, &state, ls[0..3], 7, &keep), 0x400000);
++            tp_kept.m.collective = &collective;
++            try expectOnce(&tp_kept, &half, true, 4);
++            try t.expectEqual(@as(usize, 0x200), Mock.recs[0].fn_id);
++            try t.expectEqual([3]c_uint{ 64, 3, 1 }, Mock.recs[0].grid);
++            try t.expectEqual([3]c_uint{ 256, 1, 1 }, Mock.recs[0].block);
++            try t.expectEqual([3]c_uint{ 7, 32, 3 }, Mock.recs[1].grid);
++            try t.expectEqual([3]c_uint{ 24, 8, 3 }, Mock.recs[2].grid);
++            try t.expectEqual([3]c_uint{ 20, 3, 1 }, Mock.recs[3].grid);
+ 
+             // fallbacks: false and no launch, so the caller's lane loop runs the round as before
+             const one = pass(&d, round(&d, &conv, &state, ls[0..1], 9, null), 0x400000);
+@@ -96,14 +171,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             odd_keep.layers[0].hist = 0x700004;
+             const odd_hist = pass(&d, round(&d, &conv, &state, ls[0..2], 9, &odd_keep), 0x400000);
+             try expectOnce(&odd_hist, &lw, false, 0); // a keep buffer not 16-byte aligned
+-            const collective: Collective = .{};
+-            var tp = pass(&d, round(&d, &conv, &state, ls[0..2], 9, null), 0x400000);
+-            tp.m.collective = &collective;
+-            try expectOnce(&tp, &lw, false, 0); // tensor parallel keeps the lane loop
+-            var half = lw;
+-            half.heads = .half;
+-            const halved = pass(&d, round(&d, &conv, &state, ls[0..2], 9, null), 0x400000);
+-            try expectOnce(&halved, &half, false, 0); // a rank's half of the heads: these kernels have no twin
++            var quarter = lw;
++            quarter.heads = .{ .nk = 4, .nv = 12, .q = 6, .kv = 1 };
++            const quartered = pass(&d, round(&d, &conv, &state, ls[0..2], 9, null), 0x400000);
++            try expectOnce(&quartered, &quarter, false, 0); // unsupported head split
+ 
+             _ = env.setenv("TF_FLASHNEXT_GDN_LANES", "0", 1);
+             defer _ = env.unsetenv("TF_FLASHNEXT_GDN_LANES");
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index f358cbacc..e91980704 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -38,6 +38,26 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             }
+         };
+ 
++        /// The shared-pass DeltaNet lane kernels of one head geometry: full heads or `_h8` twins (8 key and 24 value heads).
++        pub const GdnLanes = struct {
++            keep: cuda.Function,
++            front: cuda.Function,
++            chain: cuda.Function,
++            shift: cuda.Function,
++
++            /// The entry point of `field` for the full heads (suffix "") or a twin set (suffix "_h8").
++            pub fn symbol(comptime field: []const u8, comptime suffix: [:0]const u8) [:0]const u8 {
++                const names = .{ .keep = "fn_gdn_lanes_keep", .front = "fn_gdn_lanes_front", .chain = "fn_gdn_lanes_chain", .shift = "fn_gdn_lanes_shift" };
++                return @field(names, field) ++ suffix;
++            }
++
++            fn load(m: cuda.Module, comptime suffix: [:0]const u8) !GdnLanes {
++                var g: GdnLanes = undefined;
++                inline for (@typeInfo(GdnLanes).@"struct".field_names) |name| @field(g, name) = try m.function(symbol(name, suffix));
++                return g;
++            }
++        };
++
+         /// Resolved once with the other kernel forms; malformed values were refused during startup.
+         fn routedPlan() bool {
+             return @import("sys").environment.read(bool, "TF_FLASHNEXT_ROUTED_PLAN", false) catch false;
+@@ -131,11 +151,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a pending-row log.
+             front_log: cuda.Function,
+             chain_late: cuda.Function,
+-            /// A shared pass's lanes in one launch a DeltaNet step (TF_FLASHNEXT_GDN_LANES).
+-            lanes_keep: cuda.Function,
+-            lanes_front: cuda.Function,
+-            lanes_chain: cuda.Function,
+-            lanes_shift: cuda.Function,
++            /// A shared pass's lanes in one launch a DeltaNet step (TF_FLASHNEXT_GDN_LANES), whole heads and `_h8` twins.
++            gdn_lanes: GdnLanes,
++            gdn_lanes_h8: GdnLanes,
+             /// A rolled-back lane's conv windows and n-gram tail in one launch (pending rows).
+             late_roll: cuda.Function,
+             sum: cuda.Function,
+@@ -211,10 +229,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 k.gdn_h8 = try Gdn.load(k.batch, "_h8");
+                 k.front_log = try k.batch.function("fn_gdn_front_log");
+                 k.chain_late = try k.batch.function("fn_gdn_rows_late");
+-                k.lanes_keep = try k.batch.function("fn_gdn_lanes_keep");
+-                k.lanes_front = try k.batch.function("fn_gdn_lanes_front");
+-                k.lanes_chain = try k.batch.function("fn_gdn_lanes_chain");
+-                k.lanes_shift = try k.batch.function("fn_gdn_lanes_shift");
++                k.gdn_lanes = try GdnLanes.load(k.batch, "");
++                k.gdn_lanes_h8 = try GdnLanes.load(k.batch, "_h8");
+                 k.late_roll = try k.batch.function("fn_late_roll");
+                 return k;
+             }
+@@ -249,6 +265,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 return error.RowShape;
+             }
+ 
++            /// The shared-pass DeltaNet lane kernels for a layer's heads `h`: full or `_h8` twins; any other is refused.
++            pub fn gdnLanesSet(k: *const Kernels, h: Heads) error{RowShape}!*const GdnLanes {
++                if (h.eql(.full)) return &k.gdn_lanes;
++                if (h.eql(.half)) return &k.gdn_lanes_h8;
++                return error.RowShape;
++            }
++
+             pub fn loadTfq3(k: *Kernels, d: *const cuda.Driver) !void {
+                 if (k.tfq3 == null) {
+                     var tk_mod = try cuda.tfq3.Kernels.load(d);
+@@ -322,6 +345,29 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             try std.testing.expectError(error.RowShape, k.gdnSet(.{ .nk = 4, .nv = 12, .q = 6, .kv = 1 }));
+         }
+ 
++        test "a split layer's shared-pass DeltaNet lane kernels take the _h8 twins; a whole one today's" {
++            const want = [_][:0]const u8{ "fn_gdn_lanes_keep_h8", "fn_gdn_lanes_front_h8", "fn_gdn_lanes_chain_h8", "fn_gdn_lanes_shift_h8" };
++            const names = @typeInfo(GdnLanes).@"struct".field_names;
++            inline for (names, want) |field, name| {
++                try std.testing.expectEqualStrings(name, GdnLanes.symbol(field, "_h8"));
++                try std.testing.expectEqualStrings(name[0 .. name.len - 3], GdnLanes.symbol(field, ""));
++            }
++            var driver: cuda.Driver = undefined;
++            var k: Kernels = undefined;
++            inline for (names, 0..) |field, i| {
++                @field(k.gdn_lanes, field) = .{ .d = &driver, .handle = @ptrFromInt(0x300 + i) };
++                @field(k.gdn_lanes_h8, field) = .{ .d = &driver, .handle = @ptrFromInt(0x400 + i) };
++            }
++            const half = try k.gdnLanesSet(.half);
++            const full = try k.gdnLanesSet(.full);
++            inline for (names) |field| {
++                try std.testing.expectEqual(@field(k.gdn_lanes_h8, field).handle, @field(half, field).handle);
++                try std.testing.expectEqual(@field(k.gdn_lanes, field).handle, @field(full, field).handle);
++                try std.testing.expect(@field(half, field).handle != @field(full, field).handle);
++            }
++            try std.testing.expectError(error.RowShape, k.gdnLanesSet(.{ .nk = 4, .nv = 12, .q = 6, .kv = 1 }));
++        }
++
+         var caps_attribute_device: ?cuda.abi.Device = null;
+         var caps_ordinal_zero_queries: usize = 0;
+ 
+diff --git a/zig/src/families/flashnext/cuda_batch_lanes.zig b/zig/src/families/flashnext/cuda_batch_lanes.zig
+index e2090668b..2786f0d96 100644
+--- a/zig/src/families/flashnext/cuda_batch_lanes.zig
++++ b/zig/src/families/flashnext/cuda_batch_lanes.zig
+@@ -73,8 +73,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             if (comptime !@hasDecl(@TypeOf(pass.tri), "lanesGlue")) return false;
+             if (!attnLanesOn() or pass.lanes.len < 2 or pass.lanes.len > lanes_n or n > att_rows) return false;
+             if (wt.index_heads != 4 or pass.tri.lanesGlue() == null) return false;
+-            // its launches take the whole layer's heads; a rank's half under the head split goes lane by lane
+-            if (!pass.m.layers[0].heads.eql(.full)) return false;
++            const h = pass.m.layers[0].heads;
++            if (!(h.eql(.full) or h.eql(.half))) return false;
+             for (pass.lanes) |l| {
+                 if (l.seq.media != null or l.seq.pg.pt != 0 or l.seq.kv != pass.lanes[0].seq.kv or l.rows == 0 or l.rows > glue.ahead_rows) return false;
+                 if (l.seq.kc.len > wt.layers_n / 4 or l.seq.scores != pass.lanes[0].seq.scores or l.pos + l.rows > l.seq.cap) return false;
+@@ -119,9 +119,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             const scores = pass.lanes[0].seq.scores;
+             const fp8 = pass.lanes[0].seq.kv == .fp8;
+             if (fp8) {
+-                try g.attnPrepLanesKv8(pass.stream, pa, lp, li, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, s.iq, wt.eps, n);
++                try g.attnPrepLanesKv8(pass.stream, pa, lp, li, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, s.iq, wt.eps, n, lw.heads);
+             } else {
+-                try g.attnPrepLanes(pass.stream, pa, lp, li, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, s.iq, wt.eps, n);
++                try g.attnPrepLanes(pass.stream, pa, lp, li, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, s.iq, wt.eps, n, lw.heads);
+             }
+             try g.qsaPoolLanes(pass.stream, lp, li, lw.ik_scale.ptr, s.inv, wt.eps, pass.lanes.len, max_rows);
+             if (max_blocks > 0) try g.qsaScoresLanes(pass.stream, s.iq, lp, li, scores, nb, pass.lanes.len, max_rows, max_blocks);
+@@ -129,15 +129,162 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             inline for (.{ scores, li, s.qids, s.qnk, s.qspr, cint(nb), cint(wt.index_idw), cint(wt.index_top), cint(wt.index_ratio) }) |v| a.add(v);
+             try cuda.launch.launch(pass.k.select_lanes, .{ .pdl = pass.k.pdl, .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, pass.stream, &a);
+             if (fp8) {
+-                try g.attnChunksLanesKv8(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, wt.kv_heads, chunks);
++                try g.attnChunksLanesKv8(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, lw.heads, chunks);
+             } else {
+-                try g.attnChunksLanes(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, wt.kv_heads, chunks);
++                try g.attnChunksLanes(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, lw.heads, chunks);
+             }
+-            try g.attnMergeLanes(pass.stream, s.po, s.pm, s.pl, li, s.ao, s.qnk, s.qspr, n, wt.kv_heads);
++            try g.attnMergeLanes(pass.stream, s.po, s.pm, s.pl, li, s.ao, s.qnk, s.qspr, n, lw.heads);
+         }
+ 
+         fn cint(v: usize) c_int {
+             return @intCast(v);
+         }
++
++        test "attention lanes: .half + .fp8 runs prep/chunks/merge with NQ=12, NKV=1, G=12, PW=7296" {
++            const env = @import("sys").env;
++            const Heads = @import("cuda_heads.zig").NS(S).Heads;
++            const Kv = @import("cuda_kv.zig").NS(S).Kv;
++            const t = std.testing;
++
++            const Rec = struct {
++                id: usize = 0,
++                grid: [3]c_uint = .{ 0, 0, 0 },
++                block: [3]c_uint = .{ 0, 0, 0 },
++                ints: [6]c_int = @splat(0),
++            };
++            const Cap = struct {
++                var n: usize = 0;
++                var recs: [8]Rec = undefined;
++                fn launch(f: cuda.abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint, _: c_uint, _: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
++                    const id = @intFromPtr(f);
++                    if (n < recs.len) {
++                        var r: Rec = .{ .id = id, .grid = .{ gx, gy, gz }, .block = .{ bx, by, bz } };
++                        const pair: [2]usize = switch (id) {
++                            1, 2 => .{ 10, 6 },
++                            5, 6 => .{ 9, 5 },
++                            7 => .{ 7, 6 },
++                            else => .{ 0, 0 },
++                        };
++                        for (0..pair[1]) |i| r.ints[i] = @as(*const c_int, @ptrCast(@alignCast(args.?[pair[0] + i].?))).*;
++                        recs[n] = r;
++                    }
++                    n += 1;
++                    return cuda.abi.success;
++                }
++            };
++
++            var d: cuda.Driver = .{ .lib = undefined, .api = undefined };
++            d.api.cuLaunchKernel = Cap.launch;
++            const s: cuda.Stream = .{ .d = &d, .handle = null };
++            var g: glue.Glue = undefined;
++            g.pdl = false;
++            g.f.prep_lanes = .{ .d = &d, .handle = @ptrFromInt(1) };
++            g.f.prep_lanes_kv8 = .{ .d = &d, .handle = @ptrFromInt(2) };
++            g.f.pool_lanes = .{ .d = &d, .handle = @ptrFromInt(3) };
++            g.f.scores_lanes = .{ .d = &d, .handle = @ptrFromInt(4) };
++            g.f.chunks_lanes = .{ .d = &d, .handle = @ptrFromInt(5) };
++            g.f.chunks_lanes_kv8 = .{ .d = &d, .handle = @ptrFromInt(6) };
++            g.f.merge_lanes = .{ .d = &d, .handle = @ptrFromInt(7) };
++
++            Cap.n = 0;
++            try g.attnPrepLanesKv8(s, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 1e-6, 5, .half);
++            try g.attnChunksLanesKv8(s, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 5, .half, 3);
++            try g.attnMergeLanes(s, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 5, .half);
++            try t.expectEqual(@as(usize, 3), Cap.n);
++            try t.expectEqual(@as(usize, 2), Cap.recs[0].id);
++            try t.expectEqual([3]c_uint{ 5, 18, 1 }, Cap.recs[0].grid);
++            try t.expectEqualSlices(c_int, &.{ 7296, 12, 1, wt.index_heads, wt.index_dim, wt.half }, Cap.recs[0].ints[0..6]);
++            try t.expectEqual(@as(usize, 6), Cap.recs[1].id);
++            try t.expectEqual([3]c_uint{ 5, 1, 3 }, Cap.recs[1].grid);
++            try t.expectEqualSlices(c_int, &.{ 12, 1, 12, 512, wt.nch }, Cap.recs[1].ints[0..5]);
++            try t.expectEqual(@as(usize, 7), Cap.recs[2].id);
++            try t.expectEqual([3]c_uint{ 5, 12, 1 }, Cap.recs[2].grid);
++            try t.expectEqualSlices(c_int, &.{ 12, 1, 12, 512, wt.nch, 1 }, Cap.recs[2].ints[0..6]);
++
++            _ = env.unsetenv("TF_FLASHNEXT_ATTN_LANES");
++            const Tri = struct {
++                glue_ptr: *const glue.Glue,
++                pub fn lanesGlue(x: @This()) ?*const glue.Glue {
++                    return x.glue_ptr;
++                }
++            };
++            const MockLayer = struct {
++                heads: Heads,
++                q_scale: cuda.DeviceBuffer,
++                k_scale: cuda.DeviceBuffer,
++                i_scale: cuda.DeviceBuffer,
++                ik_scale: cuda.DeviceBuffer,
++            };
++            const MockSeq = struct {
++                media: ?*const anyopaque = null,
++                pg: glue.Pg = .{},
++                kv: Kv = .fp8,
++                kc: []const cuda.DeviceBuffer = &.{.{ .d = undefined, .ptr = 0x1000, .len = 0 }},
++                cap: usize = 4096,
++                scores: u64 = 0x2000,
++            };
++            const MockLane = struct {
++                seq: MockSeq = .{},
++                pos: usize = 3000,
++                rows: usize = 3,
++            };
++            const MockModel = struct {
++                layers: []const MockLayer,
++            };
++            const MockScratch = struct {
++                lanes_tab: u64 = 0x10000,
++                inv: u64 = 0x20000,
++                q: u64 = 0x30000,
++                iq: u64 = 0x40000,
++                qids: u64 = 0x50000,
++                qnk: u64 = 0x60000,
++                qspr: u64 = 0x70000,
++                po: u64 = 0x80000,
++                pm: u64 = 0x90000,
++                pl: u64 = 0xa0000,
++                ao: u64 = 0xb0000,
++            };
++            const MockKernels = struct {
++                pdl: bool = false,
++                select_lanes: cuda.Function,
++            };
++            const MockPass = struct {
++                tri: Tri,
++                lanes: []const MockLane,
++                m: MockModel,
++                s: MockScratch = .{},
++                k: MockKernels,
++                stream: cuda.Stream,
++                rows: usize = 6,
++            };
++
++            const buf: cuda.DeviceBuffer = .{ .d = &d, .ptr = 0x5000, .len = 0 };
++            var layers: [1]MockLayer = .{.{ .heads = .half, .q_scale = buf, .k_scale = buf, .i_scale = buf, .ik_scale = buf }};
++            var mock_lanes: [2]MockLane = .{ .{}, .{} };
++            var p: MockPass = .{
++                .tri = .{ .glue_ptr = &g },
++                .lanes = &mock_lanes,
++                .m = .{ .layers = &layers },
++                .k = .{ .select_lanes = .{ .d = &d, .handle = @ptrFromInt(8) } },
++                .stream = s,
++            };
++            try t.expect(!useAttn(&p, 6));
++            _ = env.setenv("TF_FLASHNEXT_ATTN_LANES", "1", 1);
++            defer _ = env.unsetenv("TF_FLASHNEXT_ATTN_LANES");
++            try t.expect(useAttn(&p, 6));
++            layers[0].heads = .{ .nk = 4, .nv = 12, .q = 6, .kv = 1 };
++            try t.expect(!useAttn(&p, 6));
++            layers[0].heads = .half;
++            try t.expect(useAttn(&p, 6));
++
++            Cap.n = 0;
++            try attn(&p, &layers[0], 0, 0xc0000);
++            const want_chunks: c_uint = @intCast(cdiv(@min(3003, wt.dense_keys), 512));
++            try t.expectEqual(@as(usize, 6), Cap.n);
++            try t.expectEqualSlices(usize, &.{ 2, 3, 4, 8, 6, 7 }, &.{ Cap.recs[0].id, Cap.recs[1].id, Cap.recs[2].id, Cap.recs[3].id, Cap.recs[4].id, Cap.recs[5].id });
++            try t.expectEqual([3]c_uint{ 6, 18, 1 }, Cap.recs[0].grid);
++            try t.expectEqual([3]c_uint{ 6, 1, want_chunks }, Cap.recs[4].grid);
++            try t.expectEqual([3]c_uint{ 6, 12, 1 }, Cap.recs[5].grid);
++        }
+     };
+ }
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index acc1f9e4c..c8b13119f 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -396,23 +396,23 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             // ---- a shared round's lanes in one launch (flashnext_attn_lanes.cuh): lp [lane][4] addresses, li the ints
+ 
+             /// attnPrep over the round's `rows` rows, each into its lane's caches at its lane's positions.
+-            pub fn attnPrepLanes(g: *const Glue, s: cuda.Stream, proj: u64, lp: u64, li: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, iq: u64, eps: f32, rows: usize) !void {
++            pub fn attnPrepLanes(g: *const Glue, s: cuda.Stream, proj: u64, lp: u64, li: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, iq: u64, eps: f32, rows: usize, h: Heads) !void {
+                 if (wt.head_dim != tile_head_dim) return error.RowShape;
+                 var a: cuda.Args = .{};
+                 ptrs(&a, &.{ proj, lp, li, q_scale, k_scale, i_scale, inv, q, iq });
+                 a.add(eps);
+-                ints(&a, &.{ wt.proj_n, wt.q_heads, wt.kv_heads, wt.index_heads, wt.index_dim, wt.half });
+-                try g.go(g.f.prep_lanes, s, .{ rows, wt.q_heads + wt.kv_heads + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
++                ints(&a, &.{ h.projN(), h.q, h.kv, wt.index_heads, wt.index_dim, wt.half });
++                try g.go(g.f.prep_lanes, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
+             }
+ 
+             /// attnPrepLanes into fp8 KV caches.
+-            pub fn attnPrepLanesKv8(g: *const Glue, s: cuda.Stream, proj: u64, lp: u64, li: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, iq: u64, eps: f32, rows: usize) !void {
++            pub fn attnPrepLanesKv8(g: *const Glue, s: cuda.Stream, proj: u64, lp: u64, li: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, iq: u64, eps: f32, rows: usize, h: Heads) !void {
+                 if (wt.head_dim != tile_head_dim) return error.RowShape;
+                 var a: cuda.Args = .{};
+                 ptrs(&a, &.{ proj, lp, li, q_scale, k_scale, i_scale, inv, q, iq });
+                 a.add(eps);
+-                ints(&a, &.{ wt.proj_n, wt.q_heads, wt.kv_heads, wt.index_heads, wt.index_dim, wt.half });
+-                try g.go(g.f.prep_lanes_kv8, s, .{ rows, wt.q_heads + wt.kv_heads + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
++                ints(&a, &.{ h.projN(), h.q, h.kv, wt.index_heads, wt.index_dim, wt.half });
++                try g.go(g.f.prep_lanes_kv8, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
+             }
+ 
+             /// qsaPool for `lanes` lanes of up to `max_rows` rows each.
+@@ -434,35 +434,37 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             }
+ 
+             /// attnChunks (sparse, the next tile ahead) over the round's rows, up to `chunks` chunks a row.
+-            pub fn attnChunksLanes(g: *const Glue, s: cuda.Stream, q: u64, lp: u64, li: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, kv: usize, chunks: usize) !void {
+-                const group = wt.q_heads / kv;
++            pub fn attnChunksLanes(g: *const Glue, s: cuda.Stream, q: u64, lp: u64, li: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, chunks: usize) !void {
++                const kv: usize = h.kv;
++                const group = h.q / kv;
+                 if (group > tile_heads) return error.RowShape;
+                 var a: cuda.Args = .{};
+                 ptrs(&a, &.{ q, lp, li, po, pm, pl, ids, nk, sparse });
+-                ints(&a, &.{ wt.q_heads, kv, group, 512, wt.nch });
++                ints(&a, &.{ h.q, kv, group, 512, wt.nch });
+                 a.add(@as(f32, 0.0625));
+                 ints(&a, &.{ wt.index_idw, 1 });
+                 try g.go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, chunkSmem(2), &a);
+             }
+ 
+             /// attnChunksLanes over fp8 KV caches.
+-            pub fn attnChunksLanesKv8(g: *const Glue, s: cuda.Stream, q: u64, lp: u64, li: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, kv: usize, chunks: usize) !void {
+-                const group = wt.q_heads / kv;
++            pub fn attnChunksLanesKv8(g: *const Glue, s: cuda.Stream, q: u64, lp: u64, li: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, chunks: usize) !void {
++                const kv: usize = h.kv;
++                const group = h.q / kv;
+                 if (group > tile_heads) return error.RowShape;
+                 var a: cuda.Args = .{};
+                 ptrs(&a, &.{ q, lp, li, po, pm, pl, ids, nk, sparse });
+-                ints(&a, &.{ wt.q_heads, kv, group, 512, wt.nch });
++                ints(&a, &.{ h.q, kv, group, 512, wt.nch });
+                 a.add(@as(f32, 0.0625));
+                 ints(&a, &.{ wt.index_idw, 1 });
+                 try g.go(g.f.chunks_lanes_kv8, s, .{ rows, kv, chunks }, 128, oneSmem(), &a);
+             }
+ 
+             /// attnMerge (sparse) over the round's rows.
+-            pub fn attnMergeLanes(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, li: u64, out: u64, nk: u64, sparse: u64, rows: usize, kv: usize) !void {
++            pub fn attnMergeLanes(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, li: u64, out: u64, nk: u64, sparse: u64, rows: usize, h: Heads) !void {
+                 var a: cuda.Args = .{};
+                 ptrs(&a, &.{ po, pm, pl, li, out, nk, sparse });
+-                ints(&a, &.{ wt.q_heads, kv, wt.q_heads / kv, 512, wt.nch, 1 });
+-                try g.go(g.f.merge_lanes, s, .{ rows, wt.q_heads, 1 }, tile_head_dim, 0, &a);
++                ints(&a, &.{ h.q, h.kv, h.q / h.kv, 512, wt.nch, 1 });
++                try g.go(g.f.merge_lanes, s, .{ rows, h.q, 1 }, tile_head_dim, 0, &a);
+             }
+ 
+             pub fn hcNormalize(g: *const Glue, s: cuda.Stream, h: u64, pss: u64, scale: u64, out: u64, eps: f32, rows: usize, dims: usize, streams: usize) !void {
+diff --git a/zig/src/families/flashnext/cuda_lanes_verify.zig b/zig/src/families/flashnext/cuda_lanes_verify.zig
+index 3fb36496b..20f72f81f 100644
+--- a/zig/src/families/flashnext/cuda_lanes_verify.zig
++++ b/zig/src/families/flashnext/cuda_lanes_verify.zig
+@@ -66,8 +66,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     try r.verifyMany(@TypeOf(self.tri()), self.tri(), seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
+                 } else try self.ops().verifyMany(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
+                 // penalized windows' rows lowered before any draw reads them (none: nothing runs)
+-                if (pens.anyActive(wins, drafted[at..][0..n])) try self.penalize(wins, drafted[at..][0..n], ds[0..n], n > 1 and cap > 1 and self.ranks == null);
+-                if (n > 1 and cap > 1 and self.ranks == null) {
++                if (pens.anyActive(wins, drafted[at..][0..n])) try self.penalize(wins, drafted[at..][0..n], ds[0..n], n > 1 and cap > 1);
++                if (n > 1 and cap > 1) {
+                     var sms: [round_streams]?mtp.Sampling = undefined;
+                     var masks: [round_streams][]const u32 = undefined;
+                     var outputs: [round_streams][]u32 = undefined;
+diff --git a/zig/src/families/flashnext/cuda_lanes_verify_test.zig b/zig/src/families/flashnext/cuda_lanes_verify_test.zig
+index 3e96d6b11..6ff9a37dd 100644
+--- a/zig/src/families/flashnext/cuda_lanes_verify_test.zig
++++ b/zig/src/families/flashnext/cuda_lanes_verify_test.zig
+@@ -113,11 +113,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             try t.expectEqual(@as(usize, 1), log.n);
+             try t.expectEqual(@as(usize, 103), log.calls[0]);
+             try t.expectEqual(@as(usize, 0), o.log.n);
+-            try t.expectEqual(@as(usize, 0), o.log.draw_groups);
++            try t.expectEqual(@as(usize, 1), o.log.draw_groups);
+             log = .{};
+             try run(&o, &.{4}, 64);
+             try t.expectEqual(@as(usize, 0), log.n);
+             try t.expectEqualSlices(usize, &.{0}, o.log.calls[0..o.log.n]);
++            try t.expectEqual(@as(usize, 0), o.log.draw_groups);
+             // a cap of 4 rows splits two 3-row windows into two lone verifies
+             try run(&o, &.{ 3, 3 }, 4);
+             try t.expectEqual(@as(usize, 0), log.n);
+diff --git a/zig/src/families/flashnext/cuda_mtp_nonfinite_more_test.zig b/zig/src/families/flashnext/cuda_mtp_nonfinite_more_test.zig
+index b1e18151b..5eeb4a177 100644
+--- a/zig/src/families/flashnext/cuda_mtp_nonfinite_more_test.zig
++++ b/zig/src/families/flashnext/cuda_mtp_nonfinite_more_test.zig
+@@ -371,5 +371,72 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 }
+             }
+         }
++
++        test "Flash Next batch draws: batched pick and draftMany stay active when main is set (TP=2)" {
++            var driver = D.driver();
++            defer cuda.download_stage.closeDriver(&driver);
++            var h = try f.head(&driver);
++            defer h.artifact.deinit();
++            var host0: [mtp.max_rows * draw.topk_max * 3]u16 align(4) = undefined;
++            var host1: [mtp.max_rows * draw.topk_max * 3]u16 align(4) = undefined;
++            var d0 = f.draft(&driver, &host0);
++            var d1 = f.draft(&driver, &host1);
++            d1.dlogits.ptr += 0x100;
++            var st: cuda.Stream = .{ .d = &driver, .handle = null };
++            const Main = ops.Main;
++            const NoopMain = struct {
++                fn forward(_: *anyopaque, _: *prompt.Seq, _: []const u32, _: @import("cuda_batch.zig").NS(S).Hooks) anyerror!void {}
++                fn verify(_: *anyopaque, _: *prompt.Seq, _: *mtp.Draft, _: []const u32) anyerror!void {}
++                fn rollback(_: *anyopaque, _: *prompt.Seq, _: *mtp.Draft, _: usize) anyerror!void {}
++            };
++            var dummy: u8 = 0;
++            const main_mirror: Main = .{ .ptr = &dummy, .forward = NoopMain.forward, .verify = NoopMain.verify, .rollback = NoopMain.rollback };
++            var e: prompt.Engine = undefined;
++            e.gpa = a;
++            e.stream = &st;
++            const Tri = struct {};
++            const tp_ops: ops.Ops(Tri) = .{ .e = &e, .tri = .{}, .h = &h, .main = main_mirror };
++            const sm: mtp.Sampling = .{ .seed = 73, .temperature = 0.7, .top_k = 2 };
++            const vals: [4]u16 = .{ 0x3f80, 0, 0x3f80, 0 };
++            const cols: [4]i32 = .{ 0, 1, 0, 1 };
++            const prev_vals = D.vals;
++            const prev_cols = D.cols;
++            D.vals = &vals;
++            D.cols = &cols;
++            defer {
++                D.vals = prev_vals;
++                D.cols = prev_cols;
++            }
++            D.best = f.reduction(mtp.promote(vals[0]), 4, 0);
++            h.draw_batch.on = true;
++            D.reset();
++            _ = try tp_ops.pick(&d0, 5, sm);
++            try t.expectEqual(@as(usize, 1), D.waits);
++            try t.expectEqual(@as(usize, 1), D.reads);
++            try joinedBeforeWait(true);
++
++            const TpFlow = struct {
++                e: *prompt.Engine,
++                h: *mtp.Head,
++                st: cuda.Stream,
++                main: ?Main,
++                pub fn stream(o: @This()) cuda.Stream {
++                    return o.st;
++                }
++                pub fn forwardHeadMany(_: @This(), ds: []const *mtp.Draft, nexts: []const []const u32, _: []const u64, _: bool) !void {
++                    for (ds, nexts) |d, nx| d.len += nx.len;
++                }
++            };
++            const flow: TpFlow = .{ .e = &e, .h = &h, .st = st, .main = main_mirror };
++            var out0: mtp.Chain = .{};
++            var out1: mtp.Chain = .{};
++            D.reset();
++            try ops.draftMany(flow, &.{ &d0, &d1 }, &.{ &.{11}, &.{12} }, &.{ 9, 10 }, &.{ 2, 2 }, &.{ 10, 20 }, &.{ sm, sm }, &.{ 0, 0 }, &.{ &out0, &out1 });
++            try t.expectEqual(@as(usize, 2), out0.n);
++            try t.expectEqual(@as(usize, 2), out1.n);
++            try t.expectEqual(@as(usize, 4), D.launches);
++            try t.expectEqual(@as(usize, 2), D.waits);
++            try t.expectEqual(@as(usize, 4), D.copies);
++        }
+     };
+ }
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index 95131476c..de7a8fed9 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -216,7 +216,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+ 
+                 /// The draft at `position` and its temperature-1 probability (Python Engine.sample_draft).
+                 pub fn pick(o: Self, d: *Draft, position: u64, sm: ?Sampling) !Pick {
+-                    return @import("cuda_draft_draw.zig").NS(S).single(o.h, o.stream(), o.e.gpa, d, position, sm, o.h.draw_batch.on and o.main == null);
++                    return @import("cuda_draft_draw.zig").NS(S).single(o.h, o.stream(), o.e.gpa, d, position, sm, o.h.draw_batch.on);
+                 }
+ 
+                 /// One shared verify group completes its reductions before drawing in stream order.
+@@ -556,7 +556,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             var step_rows: [max_lanes]u64 = undefined;
+             while (n_act > 0 and j < max_chain) : (j += 1) {
+                 var ready: ?@import("cuda_draft_draw.zig").NS(S).Ready = null;
+-                if (h.draw_batch.on and !(if (@hasField(@TypeOf(o), "main")) o.main != null else false)) {
++                if (h.draw_batch.on) {
+                     ready = try @import("cuda_draft_draw.zig").NS(S).gather(h, o.stream(), ds, act[0..n_act], sms);
+                 } else {
+                     for (act[0..n_act], 0..) |i, r| try h.best(o.stream(), ds[i].dlogits.ptr, h.ids.len, h.ids.len, 1, ds[0].best.ptr + r * 16);
+diff --git a/zig/tests/cuda/contract_fn_attn_lanes.zig b/zig/tests/cuda/contract_fn_attn_lanes.zig
+index 86f7761bf..14abd876e 100644
+--- a/zig/tests/cuda/contract_fn_attn_lanes.zig
++++ b/zig/tests/cuda/contract_fn_attn_lanes.zig
+@@ -193,14 +193,14 @@ fn launch(gpu: check.Gpu, s: cuda.Stream, k: Fns, f: Fixture, way: Way, a: std.m
+         const lp = try rig.input(tab);
+         const li = lp + flash.batch_state.lanes_ptrs;
+         inputs = try a.dupe(u8, try rig.inputBytes());
+-        try k.g.attnPrepLanes(s, proj, lp, li, qw, kw, iw, inv, q, iq, eps, n);
++        try k.g.attnPrepLanes(s, proj, lp, li, qw, kw, iw, inv, q, iq, eps, n, .full);
+         try k.g.qsaPoolLanes(s, lp, li, ikw, inv, eps, f.lanes.len, max_rows);
+         if (max_blocks > 0) try k.g.qsaScoresLanes(s, iq, lp, li, sc, nb, f.lanes.len, max_rows, max_blocks);
+         var args: cuda.Args = .{};
+         inline for (.{ sc, li, ids, nk, spr, cint(nb), cint(idw), cint(top), cint(ratio) }) |x| args.add(x);
+         try cuda.launch.launch(k.select_lanes, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, s, &args);
+-        try k.g.attnChunksLanes(s, q, lp, li, po, pm, pl, ids, nk, spr, n, kv_heads, chunks);
+-        try k.g.attnMergeLanes(s, po, pm, pl, li, ao, nk, spr, n, kv_heads);
++        try k.g.attnChunksLanes(s, q, lp, li, po, pm, pl, ids, nk, spr, n, .full, chunks);
++        try k.g.attnMergeLanes(s, po, pm, pl, li, ao, nk, spr, n, .full);
+     }
+     var out: std.ArrayList(u8) = .empty;
+     for ([_][2]u64{ .{ q, n * q_heads * head_dim * 2 }, .{ iq, n * index_heads * index_dim * 2 }, .{ ao, n * out_k * 2 }, .{ sc, n * nb * 4 }, .{ ids, n * idw * 4 }, .{ nk, n * 4 }, .{ spr, n * 4 } }) |o| try out.appendSlice(a, try rig.bytes(o[0], o[1]));
+-- 
+2.43.0
+

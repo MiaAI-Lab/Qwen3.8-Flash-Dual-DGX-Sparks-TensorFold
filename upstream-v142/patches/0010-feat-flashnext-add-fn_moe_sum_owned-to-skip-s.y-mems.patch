@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qwen38-tp2 <qwen38-tp2@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:28:59 +0100
+Subject: [PATCH 10/10] feat(flashnext): add fn_moe_sum_owned to skip s.y
+ memset, shared_out copyCols, and un-owned slots (rebased on v1.4.2)
+
+---
+ tools/test_flashnext_pdl.py                   |  4 +--
+ zig/kernels/cuda/flashnext_batch.cu           | 20 +++++++++++++
+ .../families/flashnext/cuda_batch_kernels.zig |  2 ++
+ zig/src/families/flashnext/cuda_batch_moe.zig | 15 ++++++++++
+ .../families/flashnext/cuda_moe_exchange.zig  | 17 +++++++++++
+ .../families/flashnext/cuda_moe_native.zig    | 21 ++++++++------
+ .../families/flashnext/cuda_shared_split.zig  | 11 +++++++-
+ .../flashnext/cuda_split_lane_test.zig        | 28 +++++++++++++++----
+ 8 files changed, 101 insertions(+), 17 deletions(-)
+
+diff --git a/tools/test_flashnext_pdl.py b/tools/test_flashnext_pdl.py
+index 338db7b9d..b841ee9b7 100644
+--- a/tools/test_flashnext_pdl.py
++++ b/tools/test_flashnext_pdl.py
+@@ -7,8 +7,8 @@ import unittest
+ from pdl_sass_diff import compare, TOUCHED
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+-COUNTS = {'flashnext_hc.cu': 17, 'flashnext_batch.cu': 18, 'flashnext_attn.cu': 23, 'route_rows.cu': 4, 'flashnext_hc_dense.cuh': 4, 'flashnext_gdn_lanes.cuh': 8, 'flashnext_gdn_tpr.cuh': 2, 'flashnext_gdn_fused.cuh': 2, 'flashnext_qsa_tile.cuh': 1, 'flashnext_attn_lanes.cuh': 7, 'flashnext_attn_raw.cuh': 1, 'flashnext_hc_upmix.cuh': 1}
+-MATH = {'flashnext_hc.cu': '279a555010a57709ffa82c72143704f6c6a8cb93b8777262640a9352321833a3', 'flashnext_batch.cu': '888258abe62a3c971f45e5dc349fb6187d8c9245216e776be3f5a260d3d87ba8', 'flashnext_attn.cu': 'd5518b490bc7d6bad67fd9f795f868d54fc4035ea481c541c40c6230765c7b30', 'route_rows.cu': 'f593d50c45990e9178f75ecf1f0592b9a0286f3c8f5a9db700901a1ac9799a18', 'flashnext_hc_dense.cuh': '1dccf47826d45b9dd7705692e336541823de14f2ec233f5e131793df04b4c949', 'flashnext_gdn_lanes.cuh': 'd78924354beb7e695da8913c77b0636d41a524b52f4f12a4231ec9ffb0f68b23', 'flashnext_gdn_tpr.cuh': '9672a43214cd6c716574dc6dccc3939d4ba22760d5804fef473e1c3bece187ef', 'flashnext_gdn_fused.cuh': '49e08c303431ed440d9daa37fb2626f26bd380da4d933dc277e9dc9b3db240de', 'flashnext_qsa_tile.cuh': '021e3cb424a34bef75a756133ef3b4edfb6bbf770ff4b75842a667b763ec91ad', 'flashnext_attn_lanes.cuh': '808e71bb5a71fecc1fa1a786418c4565ca800dad7dd29490fd6f19fa9df7caac', 'flashnext_hc_upmix.cuh': 'e288fbbdc14eca2da3b81865fda859c3567a7bb40afd47eef3a705f9d0f6a7e5', 'flashnext_attn_raw.cuh': 'cfcf24d1255965e2576e861b793f67c8e17f7493a0355fa0c93ad7b228677cfb'}
++COUNTS = {'flashnext_hc.cu': 17, 'flashnext_batch.cu': 19, 'flashnext_attn.cu': 23, 'route_rows.cu': 4, 'flashnext_hc_dense.cuh': 4, 'flashnext_gdn_lanes.cuh': 8, 'flashnext_gdn_tpr.cuh': 2, 'flashnext_gdn_fused.cuh': 2, 'flashnext_qsa_tile.cuh': 1, 'flashnext_attn_lanes.cuh': 7, 'flashnext_attn_raw.cuh': 1, 'flashnext_hc_upmix.cuh': 1}
++MATH = {'flashnext_hc.cu': '279a555010a57709ffa82c72143704f6c6a8cb93b8777262640a9352321833a3', 'flashnext_batch.cu': 'd492553500c7a949092f05303da365c0135dcce9b88b4a81b98cda906e92f177', 'flashnext_attn.cu': 'd5518b490bc7d6bad67fd9f795f868d54fc4035ea481c541c40c6230765c7b30', 'route_rows.cu': 'f593d50c45990e9178f75ecf1f0592b9a0286f3c8f5a9db700901a1ac9799a18', 'flashnext_hc_dense.cuh': '1dccf47826d45b9dd7705692e336541823de14f2ec233f5e131793df04b4c949', 'flashnext_gdn_lanes.cuh': 'd78924354beb7e695da8913c77b0636d41a524b52f4f12a4231ec9ffb0f68b23', 'flashnext_gdn_tpr.cuh': '9672a43214cd6c716574dc6dccc3939d4ba22760d5804fef473e1c3bece187ef', 'flashnext_gdn_fused.cuh': '49e08c303431ed440d9daa37fb2626f26bd380da4d933dc277e9dc9b3db240de', 'flashnext_qsa_tile.cuh': '021e3cb424a34bef75a756133ef3b4edfb6bbf770ff4b75842a667b763ec91ad', 'flashnext_attn_lanes.cuh': '808e71bb5a71fecc1fa1a786418c4565ca800dad7dd29490fd6f19fa9df7caac', 'flashnext_hc_upmix.cuh': 'e288fbbdc14eca2da3b81865fda859c3567a7bb40afd47eef3a705f9d0f6a7e5', 'flashnext_attn_raw.cuh': 'cfcf24d1255965e2576e861b793f67c8e17f7493a0355fa0c93ad7b228677cfb'}
+ 
+ from pdl_early_loads import PLAIN
+ 
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index 2c716781a..40a619e79 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -571,6 +571,26 @@ extern "C" __global__ void fn_moe_sum(const float* y, const float* wts, float* o
+     out[static_cast<long long>(r) * d + col] = acc;
+ }
+ 
++// TP=2 local reduction without zeroing y or copying shared_out: skips un-owned routed slots (picks == skip) and reads
++// slot slots - 1 directly from shared [rows, d]. Exact same __fmaf_rn accumulation order as fn_moe_sum.
++extern "C" __global__ void fn_moe_sum_owned(const float* y, const float* wts,
++                                            const int* picks, const float* shared,
++                                            float* out, int d, int slots, int skip) { flashnext_pdl::enter();
++    const int r = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x;
++    if (col >= d) return;
++    float acc = 0.0f;
++    const int routed = slots - 1;
++    for (int k = 0; k < routed; ++k) {
++        const long long idx = static_cast<long long>(r) * slots + k;
++        if (picks[idx] != skip) acc = __fmaf_rn(y[idx * d + col], wts[idx], acc);
++    }
++    if (shared != nullptr) {
++        const long long sidx = static_cast<long long>(r) * slots + routed;
++        acc = __fmaf_rn(shared[static_cast<long long>(r) * d + col], wts[sidx], acc);
++    }
++    out[static_cast<long long>(r) * d + col] = acc;
++}
++
+ // dst [rows, width] (rows dst_pitch apart) = the columns src [rows, width] (src_pitch apart), 16-bit values.
+ extern "C" __global__ void fn_copy_cols(const uint16_t* src, long long src_pitch, uint16_t* dst,
+                                         long long dst_pitch, int width) { flashnext_pdl::enter();
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index e91980704..a39218154 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -158,6 +158,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             late_roll: cuda.Function,
+             sum: cuda.Function,
+             moe_sum: cuda.Function,
++            moe_sum_owned: cuda.Function,
+             copy_cols: cuda.Function,
+             ep_picks: cuda.Function,
+             shift: cuda.Function,
+@@ -219,6 +220,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 errdefer if (k.expert_tile) |*tile| tile.unload();
+                 k.sum = try k.batch.function("fn_sum_slices");
+                 k.moe_sum = try k.batch.function("fn_moe_sum");
++                k.moe_sum_owned = try k.batch.function("fn_moe_sum_owned");
+                 k.copy_cols = try k.batch.function("fn_copy_cols");
+                 k.ep_picks = try k.batch.function("fn_ep_picks");
+                 k.shift = try k.batch.function("fn_shift_window");
+diff --git a/zig/src/families/flashnext/cuda_batch_moe.zig b/zig/src/families/flashnext/cuda_batch_moe.zig
+index c918aadad..943e01466 100644
+--- a/zig/src/families/flashnext/cuda_batch_moe.zig
++++ b/zig/src/families/flashnext/cuda_batch_moe.zig
+@@ -33,5 +33,20 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             a.add(batch.cint(s.slots));
+             try cuda.launch.launch(self.k.moe_sum, .{ .pdl = self.k.pdl, .grid = .{ .x = @intCast(rows), .y = dims / 256 }, .block = .{ .x = 256 } }, self.stream, &a);
+         }
++
++        /// moe_f32 rows [r0, r0 + rows): sums only owned routed slots (picks != skip) from y plus slot s.slots - 1 from shared.
++        pub fn sumSlotsOwned(self: anytype, r0: usize, rows: usize, picks: u64, shared: u64, skip: i32) !void {
++            const s = self.s;
++            var a: cuda.Args = .{};
++            a.add(s.y + r0 * s.slots * dims * 4);
++            a.add(s.wts + r0 * s.slots * 4);
++            a.add(picks + r0 * s.slots * 4);
++            a.add(if (shared != 0) shared + r0 * dims * 4 else @as(u64, 0));
++            a.add(s.moe_f32 + r0 * dims * 4);
++            a.add(batch.cint(dims));
++            a.add(batch.cint(s.slots));
++            a.add(skip);
++            try cuda.launch.launch(self.k.moe_sum_owned, .{ .pdl = self.k.pdl, .grid = .{ .x = @intCast(rows), .y = dims / 256 }, .block = .{ .x = 256 } }, self.stream, &a);
++        }
+     };
+ }
+diff --git a/zig/src/families/flashnext/cuda_moe_exchange.zig b/zig/src/families/flashnext/cuda_moe_exchange.zig
+index 8b62d7972..7e3d3379a 100644
+--- a/zig/src/families/flashnext/cuda_moe_exchange.zig
++++ b/zig/src/families/flashnext/cuda_moe_exchange.zig
+@@ -7,6 +7,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         const wt = @import("cuda_prompt_wt.zig").NS(S);
+         const mtp = @import("cuda_mtp.zig").NS(S);
+         const moe = @import("cuda_batch_moe.zig").NS(S);
++        const mixed = @import("cuda_mixed_experts.zig").NS(S);
+ 
+         const dims = wt.dims;
+         const share = cuda.rank_scatter.share;
+@@ -31,6 +32,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             return if (!localSum() and rowSplit(world, n)) 2 * block(n) else n;
+         }
+ 
++        /// True when TP=2 local reduction can skip zeroing s.y and copying s.shared_out by masking un-owned picks in fn_moe_sum_owned.
++        pub fn usesOwnedSum(native: *const mixed.Owned) bool {
++            if (native.world != 2 or !localSum()) return false;
++            if (native.exl3 != null) return false;
++            if (native.tfq5 == null and native.tfq3 == null and native.experts.format != .nvfp4) return false;
++            return @import("cuda_shared_split.zig").NS(S).isRowParallel(native);
++        }
++
+         /// Each rank sums its disjoint routed slots and shared slot locally into moe_f32, then all-reduces [n, dims].
+         pub fn runLocal(pass: anytype, c: anytype, n: usize) !void {
+             const s = pass.s;
+@@ -39,6 +48,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             pass.pending_f32 = true;
+         }
+ 
++        /// Owned-only local reduction: skips s.y zeroing and s.shared_out copyCols by masking picks == skip and reading shared directly.
++        pub fn runLocalOwned(pass: anytype, c: anytype, n: usize, picks: u64, shared: u64, skip: i32) !void {
++            const s = pass.s;
++            try moe.sumSlotsOwned(pass, 0, n, picks, shared, skip);
++            try c.sum(pass.stream, s.moe_f32, n * dims);
++            pass.pending_f32 = true;
++        }
++
+         /// y's slots, a rank's values and the other's +0, to their fp32 sum.
+         pub fn run(pass: anytype, c: anytype, n: usize) !void {
+             const s = pass.s;
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index 7a686cb87..c5dd282fe 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -17,6 +17,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         /// moeBlockKeep's native layer: each routed pair's fp32 row into y [pairs, dims], the shared slot's on rank 0.
+         pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan) !void {
+             const s = self.s;
++            const owned_sum = exchange.usesOwnedSum(native);
+             if (native.exl3) |*el| {
+                 const ek = if (self.k.exl3) |*t| t else return error.UnsupportedQuantization;
+                 if (s.exl3_scratch == 0) return error.UnsupportedQuantization;
+@@ -29,14 +30,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 const sc = try cuda.exl3_experts.fusedScratch(s.exl3_scratch, el.layer, n, s.slots);
+                 try ek.runWith(self.stream, el.layer, s.mixed, dims, .bf16, picks, 0, n, 0, sc, s.y, .{ .router = &self.k.router, .plan = plan, .tile = tile });
+                 if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+-                return finishCollective(self, native, n, pairs);
++                return finishCollective(self, native, n, pairs, 0, 0, false);
+             }
+             if (native.tfq5) |*tl| {
+                 const tk = if (self.k.tfq5) |*t| t else return error.UnsupportedQuantization;
+                 const owned = &native.experts;
++                const skip: i32 = @intCast(owned.count);
+                 const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
+                 const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
+-                if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
++                if (!owned_sum and clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+                 const mma = cuda.tfq5_prompt.mmaTile(self.k.forms.tfq5_mma, n);
+                 const grouped = self.k.tfq5_grouped != null and (mma != null or cuda.tfq5_prompt.takes(n));
+                 // a grouped or MMA pass keeps the shared expert on its side stream
+@@ -53,26 +55,26 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 if (sx == null) {
+                     if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+                 }
+-                return finishCollective(self, native, n, pairs);
++                return finishCollective(self, native, n, pairs, picks, skip, owned_sum);
+             }
+             if (native.tfq3) |*tl| {
+                 const tk = if (self.k.tfq3) |*t| t else return error.UnsupportedQuantization;
+                 const owned = &native.experts;
++                const skip: i32 = @intCast(owned.count);
+                 const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
+                 const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
+-                if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
++                if (!owned_sum and clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+                 const side = try shared.fork(self, native, n);
+                 const sl: u32 = @intCast(s.slots);
+                 if (self.k.forms.tfq3Mma(tl.layer.has_tfq4)) {
+                     const mma = self.k.tfq3_mma orelse return error.UnsupportedQuantization;
+                     const e = owned.count + 1;
+-                    const skip: i32 = @intCast(owned.count);
+                     try mma.run(tk, self.k.router, self.stream, tl.layer, s.mixed, dims, picks, sl, plan, s.moe_act, s.y, sl, n, e, skip, cuda.tfq3.moe_mma.tileFor(n), 0.0, 1, true);
+                 } else {
+                     try tk.moe(self.stream, tl.layer, s.mixed, dims, picks, sl, s.y, sl, n, sl - 1, 0.0, 1, true);
+                 }
+                 if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+-                return finishCollective(self, native, n, pairs);
++                return finishCollective(self, native, n, pairs, picks, skip, owned_sum);
+             }
+             const owned = &native.experts;
+             // Last id is skipped by routed kernels; at one rank the opt-in leaves it out of the routed plan.
+@@ -82,7 +84,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             const skip: i32 = @intCast(owned.count);
+             const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
+             const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
+-            if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
++            if (!owned_sum and clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+             const side = try shared.fork(self, native, n);
+             switch (owned.format) {
+                 .nvfp4 => {
+@@ -106,12 +108,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 else => return error.UnsupportedQuantization,
+             }
+             if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+-            return finishCollective(self, native, n, pairs);
++            return finishCollective(self, native, n, pairs, picks, skip, owned_sum);
+         }
+ 
+-        fn finishCollective(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize) !void {
++        fn finishCollective(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, picks: u64, skip: i32, owned_sum: bool) !void {
+             if (native.world == 1) return;
+             const collective = self.m.collective orelse return error.TensorParallelUnavailable;
++            if (owned_sum) return exchange.runLocalOwned(self, collective, n, picks, self.s.shared_out, skip);
+             if (native.world == 2 and exchange.localSum()) return exchange.runLocal(self, collective, n);
+             if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+             try collective.sum(self.stream, self.s.y, pairs * dims);
+diff --git a/zig/src/families/flashnext/cuda_shared_split.zig b/zig/src/families/flashnext/cuda_shared_split.zig
+index 3a7883dc4..d212a6035 100644
+--- a/zig/src/families/flashnext/cuda_shared_split.zig
++++ b/zig/src/families/flashnext/cuda_shared_split.zig
+@@ -7,6 +7,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         const ops = @import("cuda_batch_ops.zig").NS(S);
+         const mixed = @import("cuda_mixed_experts.zig").NS(S);
+ 
++        /// True when shared_expert down_proj is K-split (row-parallel .cols): full dims output from local half shared_act.
++        pub fn isRowParallel(native: *const mixed.Owned) bool {
++            if (!native.split_shared) return false;
++            const w_down = native.shared[2].native orelse return false;
++            return w_down.n == wt.dims and w_down.k == native.shared_width / 2;
++        }
++
+         pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
+             if (!native.split_shared and native.rank != 0) return;
+             const s = self.s;
+@@ -21,8 +28,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             if (!native.split_shared) return @import("cuda_batch_side.zig").NS(S).down(self, self.stream, input, native, n);
+             const row_parallel = if (native.shared[2].native) |wd| wd.n == dims and wd.k == width else false;
+             if (row_parallel) {
+-                // Row-parallel (.cols): no intermediate gather; each rank writes its full [n, dims] partial output into slot s.slots - 1.
++                // Row-parallel (.cols): no intermediate gather; each rank computes its full [n, dims] partial output in s.shared_out.
++                // When usesOwnedSum is active, fn_moe_sum_owned reads s.shared_out directly (skipping the copyCols into s.y).
+                 try self.k.projectionMatmul(self.stream, input, width, n, native.shared[2], s.shared_out, s.native_part, .f32);
++                if (@import("cuda_moe_exchange.zig").NS(S).usesOwnedSum(native)) return;
+                 try ops.copyCols(self.k, self.stream, s.shared_out, dims * 2, s.y + (s.slots - 1) * dims * 4, s.slots * dims * 2, dims * 2, n);
+                 return;
+             }
+diff --git a/zig/src/families/flashnext/cuda_split_lane_test.zig b/zig/src/families/flashnext/cuda_split_lane_test.zig
+index 66f2454ad..ff730ab81 100644
+--- a/zig/src/families/flashnext/cuda_split_lane_test.zig
++++ b/zig/src/families/flashnext/cuda_split_lane_test.zig
+@@ -455,7 +455,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             for ([_]usize{ wt.moe_w, 2 * wt.moe_w }) |shared_w| for ([_]usize{ 1, 64, 512 }) |n| for (0..2) |rank| {
+                 r.c.rank = rank;
+                 var native: @import("cuda_mixed_experts.zig").NS(S).Owned = undefined;
++                native.tfq5 = null;
++                native.tfq3 = null;
++                native.exl3 = null;
+                 native.rank = rank;
++                native.world = 2;
++                native.experts.format = .nvfp4;
+                 native.split_shared = true;
+                 native.shared_width = shared_w;
+                 const width = shared_w / 2;
+@@ -464,17 +469,30 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 native.shared[2].native = cuda.modelopt.bf16Weight(0x2000, dims, width);
+                 for (0..3) |i| native.shared[i].affine8 = null;
+                 var self: Self = .{ .k = &r.k, .s = &r.s, .m = r.pass(n, true).m, .stream = .{ .d = &r.d, .handle = null }, .tri = .{ .own = &glue } };
++                const env = @import("sys").env;
++                // Default (TF_FLASHNEXT_LOCAL_MOE_SUM=1): usesOwnedSum skips copyCols completely (fn_moe_sum_owned reads shared_out directly).
++                _ = env.unsetenv("TF_FLASHNEXT_LOCAL_MOE_SUM");
++                Rec.n = 0;
++                try @import("cuda_shared_split.zig").NS(S).run(&self, &native, n);
++                const direct = recorded();
++                const down_direct = direct[direct.len - 1];
++                const want_down_id: usize = if (n >= cuda.qmmf.prompt_rows) k32_id else qmmf_id;
++                try std.testing.expectEqual(want_down_id, down_direct.f);
++                try std.testing.expectEqual(@as(i64, @intCast(r.s.shared_act)), down_direct.a[0]);
++                try std.testing.expectEqual(@as(i64, @intCast(r.s.shared_out)), down_direct.a[1]);
++                try std.testing.expectEqual(@as(i64, @intCast(dims * 1_000_000 + width)), down_direct.a[4]);
++                try std.testing.expectEqual(@as(i64, @intCast(width)), down_direct.a[5]);
++                for (direct) |c| try std.testing.expect(c.kind != .gather and c.kind != .sum and c.f != strided_id and c.f != copy_id);
++
++                // Fallback (TF_FLASHNEXT_LOCAL_MOE_SUM=0): copies full dims partial FP32 rows into slot s.slots - 1.
++                _ = env.setenv("TF_FLASHNEXT_LOCAL_MOE_SUM", "0", 1);
++                defer _ = env.unsetenv("TF_FLASHNEXT_LOCAL_MOE_SUM");
+                 Rec.n = 0;
+                 try @import("cuda_shared_split.zig").NS(S).run(&self, &native, n);
+                 const calls = recorded();
+                 const down = calls[calls.len - 2];
+                 const copy = calls[calls.len - 1];
+-                const want_down_id: usize = if (n >= cuda.qmmf.prompt_rows) k32_id else qmmf_id;
+                 try std.testing.expectEqual(want_down_id, down.f);
+-                try std.testing.expectEqual(@as(i64, @intCast(r.s.shared_act)), down.a[0]);
+-                try std.testing.expectEqual(@as(i64, @intCast(r.s.shared_out)), down.a[1]);
+-                try std.testing.expectEqual(@as(i64, @intCast(dims * 1_000_000 + width)), down.a[4]);
+-                try std.testing.expectEqual(@as(i64, @intCast(width)), down.a[5]);
+                 try std.testing.expectEqual(copy_id, copy.f);
+                 try std.testing.expectEqualSlices(i64, &.{ @intCast(r.s.shared_out), dims * 2, @intCast(r.s.y + (wt.slots - 1) * dims * 4), wt.slots * dims * 2, dims * 2, 0 }, &copy.a);
+                 for (calls) |c| try std.testing.expect(c.kind != .gather and c.kind != .sum and c.f != strided_id);
+-- 
+2.43.0
+

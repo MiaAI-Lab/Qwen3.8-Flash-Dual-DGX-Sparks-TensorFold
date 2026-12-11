@@ -1,0 +1,106 @@
+From 8b7d2bd01539f4c4af7557a2037184e7446189c0 Mon Sep 17 00:00:00 2001
+From: qwen38-tp2 <qwen38-tp2@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 09:17:57 +0100
+Subject: [PATCH 11/11] flashnext tp2: a resumed image prompt skips the tower
+ for kept images at --tp 2
+
+The leader restored a kept state only after it sent every image row to its
+peer (from = 0), so each warm turn re-encoded all earlier images: 12.5 s
+for a turn-2 reply with 3 screenshots. Restore first on both ranks, then
+encode only images past the kept state; the follower takes the media frame
+after its restore (fed < rows).
+---
+ zig/src/families/flashnext/cuda_lanes.zig     |  8 ++--
+ .../families/flashnext/cuda_rank_media.zig    |  3 +-
+ .../flashnext/cuda_rank_media_test.zig        | 38 +++++++++++++++++++
+ 3 files changed, 44 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 825fc2d05..75b18e615 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -326,15 +326,15 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
+                     if (self.engine.loop) |lp| try d.attachLoop(self.engine.driver, self.stream, lp);
+                 }
+                 s.cached = 0;
+-                // one rank restores first so a kept state's images skip the tower; ranks send every image's rows unfed
+-                if (self.ranks == null) try snaps.resumeKept(self, s, l, ids.len, &begun);
++                // restore first so a kept state's images skip the tower, at --tp 2 too: the peer restores the same
++                // state, then takes the broadcast rows; rows before the kept state are never spliced on either rank
++                try snaps.resumeKept(self, s, l, ids.len, &begun);
+                 if (s.images.len != 0) {
+                     const v = self.vision orelse return error.VisionNotEnabled;
+-                    l.seq.media = try v.state(ids, s.images, if (self.ranks == null) l.filled.? else 0);
++                    l.seq.media = try v.state(ids, s.images, l.filled.?);
+                     if (self.ranks) |r| try r.setMedia(&l.seq);
+                 }
+                 if (l.draft) |*d| d.media = if (l.seq.media) |*m| m.view() else null;
+-                if (self.ranks != null) try snaps.resumeKept(self, s, l, ids.len, &begun);
+                 return l;
+             }
+             /// One prompt chunk, rows picked as it starts (busy for a warm pass), cut at an unkept mark; true at last.
+diff --git a/zig/src/families/flashnext/cuda_rank_media.zig b/zig/src/families/flashnext/cuda_rank_media.zig
+index fe68e6a83..cb106c346 100644
+--- a/zig/src/families/flashnext/cuda_rank_media.zig
++++ b/zig/src/families/flashnext/cuda_rank_media.zig
+@@ -27,7 +27,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             try s.ack(h);
+         }
+         pub fn receive(s: *Session, q: *prompt.Seq, h: wire.Header, payload: []const u8) !void {
+-            if (q.media != null or q.fed != 0 or h.arg > q.cap) return error.BadRankFrame;
++            // q.fed: a kept state the leader restored first (its images skipped the tower); its rows come later
++            if (q.media != null or q.fed >= h.arg or h.arg > q.cap) return error.BadRankFrame;
+             const v = s.engine.image_factory orelse return error.VisionNotEnabled;
+             var runs: [64]shared.media.Run = undefined;
+             const n = try decode(payload, &runs);
+diff --git a/zig/src/families/flashnext/cuda_rank_media_test.zig b/zig/src/families/flashnext/cuda_rank_media_test.zig
+index b152ce273..1000a7956 100644
+--- a/zig/src/families/flashnext/cuda_rank_media_test.zig
++++ b/zig/src/families/flashnext/cuda_rank_media_test.zig
+@@ -168,5 +168,43 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             try std.testing.expectEqual(@as(usize, 0), Fake.bad_free);
+             try std.testing.expectEqual(@as(usize, 0), Fake.live);
+         }
++
++        test "a follower that restored a kept state first takes the image rows, and refuses a frame its state passed" {
++            const a = std.testing.allocator;
++            var d = Fake.driver();
++            var stream: cuda.Stream = .{ .d = &d, .handle = null };
++            var engine: prompt.Engine = undefined;
++            engine.driver = &d;
++            engine.stream = &stream;
++            engine.carve = null;
++            var v: images.Vision = undefined;
++            v.a = a;
++            v.limits = .{};
++            v.encoder = encoder(&d, stream);
++            v.prep = .{ .d = &d, .handle = null };
++            v.pool = .{ .d = &d, .handle = null };
++            v.prep_paged = .{ .d = &d, .handle = null };
++            v.pool_paged = .{ .d = &d, .handle = null };
++            engine.image_factory = &v;
++            var pair: [2]c_int = undefined;
++            var s = try session(&engine, 1, &pair);
++            defer close(pair);
++            var q: prompt.Seq = undefined;
++            q.media = null;
++            q.fed = 5; // restored before the media frame (images ending by 5 skipped the tower)
++            q.cap = 64;
++            var raw: [12]u8 = undefined;
++            for ([_]u32{ 2, 4, 6 }, 0..) |x, i| std.mem.writeInt(u32, raw[i * 4 ..][0..4], x, .little);
++            const h: wire.Header = .{ .kind = .media, .object = 1, .arg = 12, .bytes = raw.len };
++            q.fed = 12;
++            try std.testing.expectError(error.BadRankFrame, media.receive(&s, &q, h, &raw));
++            q.fed = 5;
++            try std.testing.expectError(error.RankDisconnected, media.receive(&s, &q, h, &raw));
++            try std.testing.expect(!Fake.pending);
++            try std.testing.expect(q.media != null);
++            q.media.?.deinit();
++            try std.testing.expectEqual(@as(usize, 0), Fake.bad_free);
++            try std.testing.expectEqual(@as(usize, 0), Fake.live);
++        }
+     };
+ }
+-- 
+2.43.0
+

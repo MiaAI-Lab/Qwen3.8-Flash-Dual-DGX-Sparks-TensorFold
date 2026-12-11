@@ -460,6 +460,8 @@ scripts/      config.sh (all settings), local.sh.example (this setup's WORKER), 
               Sparks), nodes.sh (ssh and the RoCE link), publish-image.sh (push the image to GHCR),
               banner.sh (start.sh's banner)
 tools/        checks against the running server (needle, long context, tool calls, prompt reuse, exactness)
+upstream-v142/ opt-in: the same model on upstream TensorFold v1.4.2 --tp 2 with its own 11 patches and image
+               (its own README; does not change the defaults)
 CHANGELOG.md  what changed in each release
 CREDITS.md    who and what this builds on
 LICENSE       Apache License 2.0

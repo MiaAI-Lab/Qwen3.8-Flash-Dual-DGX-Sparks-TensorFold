@@ -5,6 +5,12 @@ Every change to this recipe, newest first. Each release names the image it serve
 
 ## Unreleased
 
+### Added
+- **`upstream-v142/`, an opt-in build on upstream TensorFold `v1.4.2` (`--tp 2`)**: the same checkpoint and the same
+  two-Spark layout on the upstream engine, with 11 bit-exact patches (FP8 KV at TP=2, TP=2 decode graphs and MoE
+  reductions, a fix for warm image turns at TP=2), its own slim Dockerfile and `start.sh` / `stop.sh`. The defaults of
+  this recipe do not change. Numbers and checks: [`upstream-v142/README.md`](upstream-v142/README.md).
+
 Patches `0010`-`0012` change the engine, so the image hash changes: setup builds the image locally until one is
 published for these patches (the v1.1 digest in `scripts/config.sh` does not apply).
 

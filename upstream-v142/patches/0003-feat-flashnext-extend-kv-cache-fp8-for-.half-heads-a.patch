@@ -1,0 +1,669 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qwen38-tp2 <qwen38-tp2@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:28:59 +0100
+Subject: [PATCH 03/10] feat(flashnext): extend --kv-cache fp8 for .half heads
+ at --tp 2
+
+---
+ zig/src/families/flashnext/cuda_kv.zig        | 64 +++++++++------
+ .../families/flashnext/cuda_lanes_explain.zig |  2 +-
+ .../families/flashnext/cuda_lanes_load.zig    | 17 ++--
+ .../flashnext/cuda_lanes_restore_test.zig     | 65 +++++++++++++++
+ zig/src/families/flashnext/cuda_mtp_draft.zig | 36 +++++++--
+ zig/src/families/flashnext/cuda_prompt.zig    |  8 +-
+ .../families/flashnext/cuda_rank_engine.zig   |  8 +-
+ .../families/flashnext/cuda_rank_verify.zig   |  2 +-
+ zig/src/families/flashnext/cuda_seq_bytes.zig | 23 ++++--
+ zig/src/families/flashnext/cuda_seq_parts.zig |  6 +-
+ zig/src/families/flashnext/cuda_snap.zig      | 81 +++++++++++++++----
+ zig/src/native/cuda_flashnext_kv8_test.zig    | 19 +++++
+ zig/tests/cuda/flashnext_kv8_tests.zig        |  8 +-
+ 13 files changed, 265 insertions(+), 74 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_kv.zig b/zig/src/families/flashnext/cuda_kv.zig
+index 4f2a06ff7..9ff1f8056 100644
+--- a/zig/src/families/flashnext/cuda_kv.zig
++++ b/zig/src/families/flashnext/cuda_kv.zig
+@@ -16,36 +16,38 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+ 
+         const std = @import("std");
+         const wt = @import("cuda_prompt_wt.zig").NS(S);
++        const Heads = @import("cuda_heads.zig").NS(S).Heads;
+ 
+         /// The attention caches' format of an engine; every sequence, draft cache and kept state of it uses the same one.
+         pub const Kv = enum {
+             bf16,
+             fp8,
+ 
+-            /// Bytes one position's keys take in one attention layer (all KV heads).
+-            pub fn keyRow(kv: Kv) usize {
++            /// Bytes one position's keys take in one attention layer at heads `h`.
++            pub fn keyRow(kv: Kv, h: Heads) usize {
+                 return switch (kv) {
+-                    .bf16 => wt.kv_heads * wt.head_dim * 2,
+-                    .fp8 => wt.kv_heads * key_stride,
++                    .bf16 => h.kvRow(),
++                    .fp8 => h.kv * key_stride,
+                 };
+             }
+ 
+-            /// Bytes one position's values take in one attention layer.
+-            pub fn valueRow(kv: Kv) usize {
++            /// Bytes one position's values take in one attention layer at heads `h`.
++            pub fn valueRow(kv: Kv, h: Heads) usize {
+                 return switch (kv) {
+-                    .bf16 => wt.kv_heads * wt.head_dim * 2,
+-                    .fp8 => wt.kv_heads * wt.head_dim,
++                    .bf16 => h.kvRow(),
++                    .fp8 => h.kv * wt.head_dim,
+                 };
+             }
+ 
+-            /// Bytes one position's keys and values take in one attention layer: 2,048 bf16, 1,056 fp8.
+-            pub fn kvRow(kv: Kv) usize {
+-                return kv.keyRow() + kv.valueRow();
++            /// Bytes one position's keys and values take in one attention layer at heads `h`:
++            /// 2,048 bf16 / 1,056 fp8 at `.full`, 1,024 bf16 / 528 fp8 at `.half`.
++            pub fn kvRow(kv: Kv, h: Heads) usize {
++                return kv.keyRow(h) + kv.valueRow(h);
+             }
+ 
+-            /// Bytes one position takes in one attention layer, the indexer's raw key included (the pooled blocks not).
+-            pub fn position(kv: Kv) usize {
+-                return kv.kvRow() + index_row;
++            /// Bytes one position takes in one attention layer at heads `h`, the indexer's raw key included (the pooled blocks not).
++            pub fn position(kv: Kv, h: Heads) usize {
++                return kv.kvRow(h) + index_row;
+             }
+         };
+ 
+@@ -191,14 +193,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         }
+ 
+         test "a position's FP8 rows: 1,056 bytes a layer, 272-byte key rows and 256-byte value rows" {
+-            try std.testing.expectEqual(@as(usize, 2048), Kv.bf16.kvRow());
+-            try std.testing.expectEqual(@as(usize, 1056), Kv.fp8.kvRow());
++            try std.testing.expectEqual(@as(usize, 2048), Kv.bf16.kvRow(.full));
++            try std.testing.expectEqual(@as(usize, 1056), Kv.fp8.kvRow(.full));
+             try std.testing.expectEqual(@as(usize, 272), key_stride);
+             try std.testing.expectEqual(@as(usize, 0), key_stride % 16);
+-            try std.testing.expectEqual(@as(usize, 2 * 272), Kv.fp8.keyRow());
+-            try std.testing.expectEqual(@as(usize, 2 * 256), Kv.fp8.valueRow());
+-            try std.testing.expectEqual(@as(usize, 2048 + 256), Kv.bf16.position());
+-            try std.testing.expectEqual(@as(usize, 1056 + 256), Kv.fp8.position());
++            try std.testing.expectEqual(@as(usize, 2 * 272), Kv.fp8.keyRow(.full));
++            try std.testing.expectEqual(@as(usize, 2 * 256), Kv.fp8.valueRow(.full));
++            try std.testing.expectEqual(@as(usize, 2048 + 256), Kv.bf16.position(.full));
++            try std.testing.expectEqual(@as(usize, 1056 + 256), Kv.fp8.position(.full));
+             // the trailer holds both scales and 8 zero bytes
+             try std.testing.expectEqual(@as(usize, key_stride), value_scale_at + 4 + 8);
+             // slots are position-major, head-minor: the rows of one position are adjacent
+@@ -207,12 +209,28 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             try std.testing.expectEqual(@as(usize, 3 * 256), valueRowAt(slotOf(1, 1)));
+         }
+ 
++        test "half the heads' FP8 rows: 528 bytes a layer (272 key + 256 value), halving full's KV rows" {
++            for ([_]Kv{ .bf16, .fp8 }) |kv| {
++                try std.testing.expectEqual(kv.keyRow(.full) / 2, kv.keyRow(.half));
++                try std.testing.expectEqual(kv.valueRow(.full) / 2, kv.valueRow(.half));
++                try std.testing.expectEqual(kv.kvRow(.full) / 2, kv.kvRow(.half));
++            }
++            try std.testing.expectEqual(@as(usize, 512), Kv.bf16.keyRow(.half));
++            try std.testing.expectEqual(@as(usize, 512), Kv.bf16.valueRow(.half));
++            try std.testing.expectEqual(@as(usize, 1024), Kv.bf16.kvRow(.half));
++            try std.testing.expectEqual(@as(usize, 272), Kv.fp8.keyRow(.half));
++            try std.testing.expectEqual(@as(usize, 256), Kv.fp8.valueRow(.half));
++            try std.testing.expectEqual(@as(usize, 528), Kv.fp8.kvRow(.half));
++            try std.testing.expectEqual(@as(usize, 1024 + 256), Kv.bf16.position(.half));
++            try std.testing.expectEqual(@as(usize, 528 + 256), Kv.fp8.position(.half));
++        }
++
+         test "the README's per-token figures: 13 layers of 1,376 bytes, 17,888 fp8 against 30,784 bf16" {
+             const pooled = wt.index_dim * 2 / wt.index_ratio; // a block of 4 positions pools to one 256-byte row
+             try std.testing.expectEqual(@as(usize, 64), pooled);
+-            try std.testing.expectEqual(@as(usize, 1376), Kv.fp8.position() + pooled);
+-            try std.testing.expectEqual(@as(usize, 17888), 13 * (Kv.fp8.position() + pooled));
+-            try std.testing.expectEqual(@as(usize, 30784), 13 * (Kv.bf16.position() + pooled));
++            try std.testing.expectEqual(@as(usize, 1376), Kv.fp8.position(.full) + pooled);
++            try std.testing.expectEqual(@as(usize, 17888), 13 * (Kv.fp8.position(.full) + pooled));
++            try std.testing.expectEqual(@as(usize, 30784), 13 * (Kv.bf16.position(.full) + pooled));
+         }
+ 
+         test "the e4m3 table: 126 finite magnitudes, 448 at the top, 2^-9 at the bottom, NaN at 0x7F" {
+diff --git a/zig/src/families/flashnext/cuda_lanes_explain.zig b/zig/src/families/flashnext/cuda_lanes_explain.zig
+index 8ef19b366..757257dfd 100644
+--- a/zig/src/families/flashnext/cuda_lanes_explain.zig
++++ b/zig/src/families/flashnext/cuda_lanes_explain.zig
+@@ -44,7 +44,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 else => @import("cuda_images.zig").NS(S).Vision.explain(err),
+                 error.PocketOfAnotherSize => "a lesson's pocket is wider than the layer's loaded one: restart the server on the folder",
+                 error.UnsupportedLearningFormat => "--slide requires the affine 4-bit group-32 single-rank Flash Next checkpoint",
+-                error.Fp8KvUnsupported => "--kv-cache fp8 runs on Flash Next's own glue on one rank: serve it without --tp, --slide or TENSORFOLD_CUDA_KERNELS, or without --kv-cache fp8",
++                error.Fp8KvUnsupported => "--kv-cache fp8 runs on Flash Next's own glue on contiguous caches: serve it without --slide, TF_FLASHNEXT_KV_PAGES or TENSORFOLD_CUDA_KERNELS, or without --kv-cache fp8",
+                 error.TrainingOnCapturedGlue => "--slide trains on Flash Next's own glue: serve it without TENSORFOLD_CUDA_KERNELS",
+             };
+         }
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 703327652..011317192 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -69,8 +69,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             const carve = @import("cuda_carve.zig").NS(S);
+             const carveout = try carve.open(gpa, ctx, o.tp); // null when off; the engine owns it once its plan is set
+             errdefer if (carveout) |c| carve.close(gpa, c);
+-            // --kv-cache fp8 (cuda_kv.zig) is written and read by our own glue on one rank, on contiguous caches, and the learner's passes keep bf16
+-            if (o.kv8 and (o.tp != 1 or captured != null or o.slide or page_tokens > 0 or carveout != null or o.loop_adapter != null or use_dflash)) return error.Fp8KvUnsupported;
++            // --kv-cache fp8 (cuda_kv.zig) is written and read by our own glue on contiguous caches, and the learner's passes keep bf16
++            if (o.kv8 and (captured != null or o.slide or page_tokens > 0 or carveout != null or o.loop_adapter != null or use_dflash)) return error.Fp8KvUnsupported;
+             const driver: *cuda.Driver = @constCast(ctx.d);
+             const own = try gpa.create(Cuda);
+             errdefer gpa.destroy(own);
+@@ -87,6 +87,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             if (o.tp == 2) {
+                 var id = try ranks.identity(gpa, io, dir, o.context, chunk);
+                 id.mtp = @intFromBool(o.drafts);
++                id.kv8 = @intFromBool(o.kv8);
+                 if (o.vision) |v| {
+                     try @import("qwen_vision").media.checkLimits(v);
+                     id.image_tokens = v.image_tokens;
+@@ -175,7 +176,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             } else if (own.head) |h| {
+                 stream_bytes += mtp.Draft.bytesKv(window, h.ids.len, own.engine.chunk, own.engine.heads, kv);
+                 stream_bytes += @import("cuda_loop_draft.zig").NS(S).Extra.bytes(own.engine.loop, mtp.Draft.Layout.of(own.engine.heads), mtp.Draft.late());
+-            } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
++            } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytesKv(window, 1, own.engine.chunk, own.engine.heads, kv);
+             if (o.vision) |v| stream_bytes += visionStreamBytes(v, o.context);
+             if (page_tokens > 0) {
+                 // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
+@@ -247,10 +248,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         /// Device bytes each admitted stream allocates at a `window`-token cache on one rank: its sequence and, with the MTP head
+         /// (`head_ids` its draft vocabulary, null without it), the head's cache and window buffers.
+         pub fn streamBytes(kv: prompt.kv_format.Kv, window: usize, head_ids: ?usize, chunk: usize, tp_head: bool) usize {
+-            var n = prompt.seqBytesFor(kv, window, .full);
++            return streamBytesFor(kv, window, head_ids, chunk, tp_head, .full);
++        }
++
++        pub fn streamBytesFor(kv: prompt.kv_format.Kv, window: usize, head_ids: ?usize, chunk: usize, tp_head: bool, h: @import("cuda_heads.zig").NS(S).Heads) usize {
++            var n = prompt.seqBytesFor(kv, window, h);
+             if (head_ids) |ids| {
+-                n += mtp.Draft.bytesKv(window, ids, chunk, .full, kv);
+-            } else if (tp_head) n += mtp.Draft.bytesKv(window, 1, chunk, .full, kv);
++                n += mtp.Draft.bytesKv(window, ids, chunk, h, kv);
++            } else if (tp_head) n += mtp.Draft.bytesKv(window, 1, chunk, h, kv);
+             return n;
+         }
+ 
+diff --git a/zig/src/families/flashnext/cuda_lanes_restore_test.zig b/zig/src/families/flashnext/cuda_lanes_restore_test.zig
+index 574b8dd48..e6b16105a 100644
+--- a/zig/src/families/flashnext/cuda_lanes_restore_test.zig
++++ b/zig/src/families/flashnext/cuda_lanes_restore_test.zig
+@@ -69,6 +69,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             engine.heads = .full;
+             engine.loop = null;
+             engine.carve = null;
++            engine.kv = .bf16;
+             var pair: [2]std.posix.socket_t = undefined;
+             if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
+             defer _ = std.c.close(pair[0]);
+@@ -161,6 +162,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             engine.chunk = 16;
+             engine.heads = .full;
+             engine.loop = null;
++            engine.kv = .bf16;
+             engine.round_graph = .{};
+             engine.carve = null;
+             var pair: [2]std.posix.socket_t = undefined;
+@@ -278,6 +280,69 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                         }
+                     }.check, null);
+                 }
++
++                test "rank cache restore: half-head fp8 snapshot saves, restores, and refuses head_kv mismatch before rank command" {
++                    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
++                    const a = std.testing.allocator;
++                    Device.next = 0x100000;
++                    Device.copies = 0;
++                    var driver = Device.driver();
++                    var stream: cuda.Stream = .{ .d = &driver, .handle = null };
++                    var engine: prompt.Engine = undefined;
++                    engine.gpa = a;
++                    engine.driver = &driver;
++                    engine.stream = &stream;
++                    engine.eos = 7;
++                    engine.chunk = 16;
++                    engine.round_graph = .{};
++                    engine.heads = .half;
++                    engine.kv = .fp8;
++                    engine.loop = null;
++                    engine.carve = null;
++                    var pair: [2]std.posix.socket_t = undefined;
++                    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
++                    defer _ = std.c.close(pair[0]);
++                    defer _ = std.c.close(pair[1]);
++                    const nonblock: c_int = @bitCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
++                    for (pair) |fd| {
++                        const flags = std.c.fcntl(fd, std.c.F.GETFL);
++                        if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) < 0) return error.Nonblocking;
++                    }
++                    const peer: wire.Link = .{ .fd = pair[1] };
++                    try peer.sendHeader(.{ .kind = .ack, .sequence = 1, .object = 1 }, wire.deadline(1000));
++                    try peer.sendHeader(.{ .kind = .ack, .sequence = 2, .object = 1 }, wire.deadline(1000));
++                    var rank: ranks.Session = .{ .gpa = a, .rank = 0, .link = .{ .fd = pair[0] }, .collective = undefined, .engine = &engine };
++                    rank.collective.failed = false;
++                    rank.collective.round_graph = null;
++                    var q = try engine.newSeq(64);
++                    defer q.deinit(a);
++                    q.rank_id = 1;
++                    q.fed = 4;
++                    var d_fp8 = try mtp.Draft.initKv(a, &driver, stream, 64, 1, engine.chunk, .half, .fp8);
++                    defer d_fp8.deinit();
++                    d_fp8.len = 4;
++                    const kept = try rank.save(&q, &d_fp8);
++                    defer snap.drop(a, stream, kept);
++                    try std.testing.expect(kept.heads.eql(.half));
++                    try std.testing.expectEqual(@import("cuda_kv.zig").NS(S).Kv.fp8, kept.kv);
++                    try std.testing.expectEqual(@import("cuda_kv.zig").NS(S).Kv.fp8, kept.head_kv);
++                    const save_hdr = try peer.receiveHeader(wire.deadline(1000));
++                    try std.testing.expectEqual(wire.Kind.save, save_hdr.kind);
++
++                    // a bf16-head stream refuses the fp8-head snapshot before sending .restore or poisoning the session
++                    var d_bf16 = try mtp.Draft.initKv(a, &driver, stream, 64, 1, engine.chunk, .half, .bf16);
++                    defer d_bf16.deinit();
++                    try std.testing.expectError(error.NoHeadState, rank.restore(&q, &d_bf16, kept));
++                    try std.testing.expect(!rank.stopped and !rank.collective.failed);
++                    try std.testing.expectEqual(@as(u64, 2), rank.next);
++
++                    // matching fp8-head stream restores cleanly over the rank link
++                    try rank.restore(&q, &d_fp8, kept);
++                    const res_hdr = try peer.receiveHeader(wire.deadline(1000));
++                    try std.testing.expectEqual(wire.Kind.restore, res_hdr.kind);
++                    try std.testing.expectEqual(@as(u64, 3), rank.next);
++                    rank.stopped = true;
++                }
+             };
+         }
+     };
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index a99c936d4..901ae12fd 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -168,7 +168,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+ 
+             /// The head's cache rows for `cap` positions in format `kv`: keys, values (cuda_kv.zig for fp8), indexer keys, pooled.
+             fn headBytes(cap: usize, kv: kv_format.Kv) usize {
+-                const kvb = if (kv == .fp8) cap * kv.kvRow() else 2 * sizes.kvBytes(cap, head_heads);
++                const kvb = cap * kv.kvRow(head_heads);
+                 return kvb + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
+             }
+ 
+@@ -214,12 +214,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 return initKv(gpa, driver, stream, cap, draft_n, rows, h, .bf16);
+             }
+ 
+-            /// The head cache's key and value rows of one position in format `kv`.
++            /// The head cache's key and value rows of one position in format `kv` (head_heads is always `.full`).
+             fn keyRow(kv: kv_format.Kv) usize {
+-                return if (kv == .fp8) kv.keyRow() else head_heads.kvRow();
++                return kv.keyRow(head_heads);
+             }
+             fn valueRow(kv: kv_format.Kv) usize {
+-                return if (kv == .fp8) kv.valueRow() else head_heads.kvRow();
++                return kv.valueRow(head_heads);
+             }
+ 
+             /// init with the head's cache in format `kv`.
+@@ -543,11 +543,31 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         }
+ 
+         test "a head cache in fp8 takes 1,056 + 256 bytes a position, its pooled blocks and window buffers as in bf16" {
+-            for ([_]usize{ 1, 4, 5, 8192 }) |cap| {
+-                try std.testing.expectEqual(Draft.bytes(cap, 100, 64, .full), Draft.bytesKv(cap, 100, 64, .full, .bf16));
+-                try std.testing.expectEqual(cap * (2048 - 1056), Draft.bytesKv(cap, 100, 64, .full, .bf16) - Draft.bytesKv(cap, 100, 64, .full, .fp8));
++            for ([_]Heads{ .full, .half }) |h| {
++                for ([_]usize{ 1, 4, 5, 8192 }) |cap| {
++                    try std.testing.expectEqual(Draft.bytes(cap, 100, 64, h), Draft.bytesKv(cap, 100, 64, h, .bf16));
++                    // the MTP head keeps full KV heads even when model layers are `.half`
++                    try std.testing.expectEqual(cap * (2048 - 1056), Draft.bytesKv(cap, 100, 64, h, .bf16) - Draft.bytesKv(cap, 100, 64, h, .fp8));
++                }
++                try std.testing.expectEqual(@as(usize, 1056 + 256), Draft.bytesKv(6, 1, 1, h, .fp8) - Draft.bytesKv(5, 1, 1, h, .fp8));
+             }
+-            try std.testing.expectEqual(@as(usize, 1056 + 256), Draft.bytesKv(6, 1, 1, .full, .fp8) - Draft.bytesKv(5, 1, 1, .full, .fp8));
++            // between .full and .half under .fp8, only the DeltaNet saved/spare buffers differ
++            try std.testing.expectEqual(
++                Draft.bytes(4096, 100, 64, .full) - Draft.bytes(4096, 100, 64, .half),
++                Draft.bytesKv(4096, 100, 64, .full, .fp8) - Draft.bytesKv(4096, 100, 64, .half, .fp8),
++            );
++        }
++
++        test "headFormat under .half and .fp8 keeps a bf16 head cache while the stream fits its charge" {
++            const window: usize = 262144 + 32;
++            const draft_ids: usize = 79591;
++            const chunk: usize = 1536;
++            try std.testing.expectEqual(kv_format.Kv.bf16, headFormat(.bf16, window, window, draft_ids, chunk, .half));
++            try std.testing.expectEqual(kv_format.Kv.fp8, headFormat(.fp8, window, window, draft_ids, chunk, .half));
++            try std.testing.expectEqual(kv_format.Kv.bf16, headFormat(.fp8, 65536, window, draft_ids, chunk, .half));
++            const charged = sizes.seqBytesFor(.fp8, window, .half) + Draft.bytesKv(window, draft_ids, chunk, .half, .fp8);
++            const used_64k = sizes.seqBytesFor(.fp8, 65536, .half) + Draft.bytesKv(65536, draft_ids, chunk, .half, .bf16);
++            try std.testing.expect(used_64k <= charged);
+         }
+     };
+ }
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 03c56dd23..6b36f3ece 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -324,14 +324,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 // One rollback owns every published array, and drains before releasing any destination.
+                 errdefer seq.deinit(e.gpa);
+                 seq.logits = try e.gpa.alloc(u8, vocab * 2);
+-                // --kv-cache fp8 rows are contiguous and whole-layer (one rank): cuda_lanes_load.zig refuses pages and --tp with it
+-                if (e.kv == .fp8 and (seq.paged != null or !e.heads.eql(.full))) return error.KvCacheFp8Unsupported;
++                // --kv-cache fp8 rows are contiguous (cuda_lanes_load.zig refuses pages with them)
++                if (e.kv == .fp8 and seq.paged != null) return error.KvCacheFp8Unsupported;
+                 seq.conv = try zeros(e.gpa, e.driver, e.stream.*, linear_n + loop_state.slotsOf(e.loop)[0], sizes.convBytes(e.heads), &.{});
+                 seq.state = try zeros(e.gpa, e.driver, e.stream.*, linear_n + loop_state.slotsOf(e.loop)[0], sizes.stateBytes(e.heads), &.{});
+                 // TF_CUDA_CARVEOUT: a contiguous cache's first planes in the carveout while no other cache holds it
+                 if (seq.paged == null) if (e.carve) |c| try c.take(&seq.carved, cap);
+-                seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], if (e.kv == .fp8) cap * e.kv.keyRow() else sizes.kvBytes(cap, e.heads), seq.carved.of(.key));
+-                seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], if (e.kv == .fp8) cap * e.kv.valueRow() else sizes.kvBytes(cap, e.heads), seq.carved.of(.value));
++                seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], cap * e.kv.keyRow(e.heads), seq.carved.of(.key));
++                seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], cap * e.kv.valueRow(e.heads), seq.carved.of(.value));
+                 seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], sizes.indexBytes(cap), seq.carved.of(.index));
+                 seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try buffers(e.gpa, e.driver, attn_n + loop_state.slotsOf(e.loop)[1], pooledBytes(cap), seq.carved.of(.pooled));
+                 seq.tail = try cuda.DeviceBuffer.alloc(e.driver, ple_tail_n * wide * 2);
+diff --git a/zig/src/families/flashnext/cuda_rank_engine.zig b/zig/src/families/flashnext/cuda_rank_engine.zig
+index c81d4ad71..80a421515 100644
+--- a/zig/src/families/flashnext/cuda_rank_engine.zig
++++ b/zig/src/families/flashnext/cuda_rank_engine.zig
+@@ -26,6 +26,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             image_tokens: u64 = 0,
+             max_images: u64 = 0,
+             dense_split: u64 = 0,
++            kv8: u64 = 0,
+         };
+ 
+         fn fileHash(io: std.Io, path: []const u8) ![32]u8 {
+@@ -285,7 +286,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             /// Refused before the peer moves when this state can't serve `q`.
+             pub fn restore(s: *Session, q: *prompt.Seq, d: ?*mtp.Draft, kept: *const snaps.Snap) !void {
+                 if (kept.at > q.cap) return error.SequenceTooShort;
+-                if (d) |w| if (!kept.head or kept.at > w.cap) return error.NoHeadState;
++                if (!kept.heads.eql(q.heads)) return error.SnapShape;
++                if (kept.kv != q.kv) return error.KvFormat;
++                if (d) |w| if (!kept.head or kept.at > w.cap or w.kv != kept.head_kv) return error.NoHeadState;
+                 const h = try s.command(.{ .kind = .restore, .object = q.rank_id, .arg = kept.rank_id }, &.{});
+                 errdefer s.poison();
+                 try snaps.restore(s.engine.stream.*, q, d, kept);
+@@ -481,6 +484,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             other = base;
+             other.head_sharded = 1;
+             try std.testing.expect(!sameIdentity(base, other));
++            other = base;
++            other.kv8 = 1;
++            try std.testing.expect(!sameIdentity(base, other));
+         }
+ 
+         test "rank operations refuse invalid geometry and unsupported hooks before execution" {
+diff --git a/zig/src/families/flashnext/cuda_rank_verify.zig b/zig/src/families/flashnext/cuda_rank_verify.zig
+index c32ef738c..f13bd8f7f 100644
+--- a/zig/src/families/flashnext/cuda_rank_verify.zig
++++ b/zig/src/families/flashnext/cuda_rank_verify.zig
+@@ -80,7 +80,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+ 
+         /// Rank 1's window state for a sequence: one draft row, the head's absorb rows (Session.window's form).
+         pub fn makeWindow(s: *Session, q: *const prompt.Seq) !mtp.Draft {
+-            return mtp.Draft.init(s.gpa, s.engine.driver, s.engine.stream.*, q.cap, 1, s.engine.chunk, s.engine.heads);
++            return mtp.Draft.initKv(s.gpa, s.engine.driver, s.engine.stream.*, q.cap, 1, s.engine.chunk, s.engine.heads, s.engine.kv);
+         }
+ 
+         fn limitOf(s: *const Session) usize {
+diff --git a/zig/src/families/flashnext/cuda_seq_bytes.zig b/zig/src/families/flashnext/cuda_seq_bytes.zig
+index 46d8d8f44..4ff2f3051 100644
+--- a/zig/src/families/flashnext/cuda_seq_bytes.zig
++++ b/zig/src/families/flashnext/cuda_seq_bytes.zig
+@@ -51,12 +51,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             return linear + attnBytes(cap, h) + wt.ple_tail_n * wt.wide * 2;
+         }
+ 
+-        /// seqBytes with the attention caches in format `format` (--kv-cache): 1,056 bytes a position and layer for fp8 keys and
+-        /// values. fp8 caches hold the whole layer's KV heads (one rank, contiguous).
++        /// seqBytes with the attention caches in format `format` (--kv-cache): 1,056 bytes a position and layer at `.full`
++        /// (528 at `.half`) for fp8 keys and values, against 2,048 (1,024) for bf16.
+         pub fn seqBytesFor(format: Kv, cap: usize, h: Heads) usize {
+-            if (format == .bf16) return seqBytes(cap, h);
+             const linear = linear_n * (convBytes(h) + stateBytes(h));
+-            const attn = attn_n * (cap * format.kvRow() + indexBytes(cap) + pooledBytes(cap));
++            const attn = attn_n * (cap * format.kvRow(h) + indexBytes(cap) + pooledBytes(cap));
+             return linear + attn + wt.ple_tail_n * wt.wide * 2;
+         }
+ 
+@@ -105,7 +104,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         }
+ 
+         test "fp8 caches take 1,056 + 256 bytes a position and layer, and the pooled blocks stay bf16" {
+-            const per_token = attn_n * (Kv.fp8.kvRow() + index_dim * 2);
++            const per_token = attn_n * (Kv.fp8.kvRow(.full) + index_dim * 2);
+             try std.testing.expectEqual(per_token, seqBytesFor(.fp8, 6, .full) - seqBytesFor(.fp8, 5, .full));
+             try std.testing.expectEqual(per_token + attn_n * index_dim * 2, seqBytesFor(.fp8, 5, .full) - seqBytesFor(.fp8, 4, .full));
+             // the default format is the one seqBytes always had
+@@ -114,5 +113,19 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             const d = seqBytesFor(.bf16, max_tokens, .full) - seqBytesFor(.fp8, max_tokens, .full);
+             try std.testing.expectEqual(max_tokens * attn_n * (2048 - 1056), d);
+         }
++
++        test "a half-head sequence in fp8 takes 528 + 256 bytes a position and layer, halving KV against full" {
++            const per_token = attn_n * (Kv.fp8.kvRow(.half) + index_dim * 2);
++            try std.testing.expectEqual(@as(usize, 12 * (528 + 256)), per_token);
++            try std.testing.expectEqual(per_token, seqBytesFor(.fp8, 6, .half) - seqBytesFor(.fp8, 5, .half));
++            try std.testing.expectEqual(per_token + attn_n * index_dim * 2, seqBytesFor(.fp8, 5, .half) - seqBytesFor(.fp8, 4, .half));
++            for ([_]usize{ 0, 1, 4, 5, 4096, max_tokens }) |cap| {
++                try std.testing.expectEqual(seqBytes(cap, .half), seqBytesFor(.bf16, cap, .half));
++                try std.testing.expectEqual(cap * attn_n * (1024 - 528), seqBytesFor(.bf16, cap, .half) - seqBytesFor(.fp8, cap, .half));
++                // full vs half in fp8 differs by half the DeltaNet conv/state and half the fp8 KV rows (indexer & tail stay whole)
++                const expected_split_diff = linear_n * (convBytes(.full) - convBytes(.half) + stateBytes(.full) - stateBytes(.half)) + attn_n * cap * 528;
++                try std.testing.expectEqual(expected_split_diff, seqBytesFor(.fp8, cap, .full) - seqBytesFor(.fp8, cap, .half));
++            }
++        }
+     };
+ }
+diff --git a/zig/src/families/flashnext/cuda_seq_parts.zig b/zig/src/families/flashnext/cuda_seq_parts.zig
+index bb977b79b..b1b9a869c 100644
+--- a/zig/src/families/flashnext/cuda_seq_parts.zig
++++ b/zig/src/families/flashnext/cuda_seq_parts.zig
+@@ -60,8 +60,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 .kv = e.kv,
+             };
+             errdefer seq.deinit(e.gpa);
+-            // --kv-cache fp8 rows hold the whole layer's KV heads (one rank)
+-            if (e.kv == .fp8 and !e.heads.eql(.full)) return error.KvCacheFp8Unsupported;
+             seq.logits = try e.gpa.alloc(u8, vocab * 2);
+             try e.stream.d.check(e.stream.d.api.cuMemsetD8Async(block.ptr, 0, seqPartsBytes(e.heads), e.stream.handle), "cuMemsetD8Async");
+             var at = block.ptr;
+@@ -70,8 +68,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             seq.tail = viewAt(e.driver, &at, ple_tail_n * wide * 2);
+             // TF_CUDA_CARVEOUT: the planes the load plan counts into the room are claimed here, as newSeqOn does.
+             if (e.carve) |c| try c.take(&seq.carved, cap);
+-            seq.kc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, if (e.kv == .fp8) cap * e.kv.keyRow() else sizes.kvBytes(cap, e.heads), seq.carved.of(.key));
+-            seq.vc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, if (e.kv == .fp8) cap * e.kv.valueRow() else sizes.kvBytes(cap, e.heads), seq.carved.of(.value));
++            seq.kc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, cap * e.kv.keyRow(e.heads), seq.carved.of(.key));
++            seq.vc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, cap * e.kv.valueRow(e.heads), seq.carved.of(.value));
+             seq.ikc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap), seq.carved.of(.index));
+             seq.pooled = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.pooledBytes(cap), seq.carved.of(.pooled));
+             return seq;
+diff --git a/zig/src/families/flashnext/cuda_snap.zig b/zig/src/families/flashnext/cuda_snap.zig
+index f80308847..52f774af0 100644
+--- a/zig/src/families/flashnext/cuda_snap.zig
++++ b/zig/src/families/flashnext/cuda_snap.zig
+@@ -25,17 +25,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         /// A state's shape for its disk image (cuda_disk.zig, one rank, the whole layer): layer counts and bytes a row.
+         pub const shape = .{ .linear = wt.linear_n, .attn = wt.attn_n, .conv = sizes.convBytes(.full), .state = sizes.stateBytes(.full), .kv_row = Heads.full.kvRow(), .index_row = index_row, .ratio = wt.index_ratio, .tail = tail_bytes };
+ 
+-        /// A key row and a value row of one position at heads `h` in format `kv` (--kv-cache fp8: whole heads, cuda_kv.zig).
+-        fn keyRow(h: Heads, kv: Kv) usize {
+-            return if (kv == .fp8) kv.keyRow() else h.kvRow();
+-        }
+-        fn valueRow(h: Heads, kv: Kv) usize {
+-            return if (kv == .fp8) kv.valueRow() else h.kvRow();
+-        }
+-
+         /// One attention cache's first `at` key, value and indexer-key rows.
+         fn attnBytes(at: usize, h: Heads, kv: Kv) usize {
+-            return at * (keyRow(h, kv) + valueRow(h, kv) + index_row) + at / wt.index_ratio * index_row;
++            return at * (kv.keyRow(h) + kv.valueRow(h) + index_row) + at / wt.index_ratio * index_row;
+         }
+ 
+         /// Device bytes a state at the model's heads after `at` tokens takes.
+@@ -103,9 +95,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             pub fn state(li: usize) u64 {
+                 return wt.linear_n * conv_bytes + li * state_bytes;
+             }
+-            /// The n-gram tail of a state after `n` tokens (after every attention cache's rows in format `kv`).
++            /// The n-gram tail of a state at heads `h` after `n` tokens (after every attention cache's rows in format `kv`).
++            pub fn tailKv(n: usize, h: Heads, kv: Kv) u64 {
++                return wt.linear_n * (sizes.convBytes(h) + sizes.stateBytes(h)) + wt.attn_n * attnBytes(n, h, kv);
++            }
++            /// The n-gram tail of a whole-head state after `n` tokens (after every attention cache's rows in format `kv`).
+             pub fn tail(n: usize, kv: Kv) u64 {
+-                return wt.linear_n * (conv_bytes + state_bytes) + wt.attn_n * attnBytes(n, .full, kv);
++                return tailKv(n, .full, kv);
+             }
+         };
+ 
+@@ -144,8 +140,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+ 
+         /// An attention cache's pieces for `at` rows: complete pooled blocks only.
+         fn attnOrder(layers: usize, at: usize, h: Heads, kv: Kv) [4]Piece {
+-            const kr = keyRow(h, kv);
+-            const vr = valueRow(h, kv);
++            const kr = kv.keyRow(h);
++            const vr = kv.valueRow(h);
+             return .{
+                 .{ .layers = layers, .n = at * kr, .row = kr },
+                 .{ .layers = layers, .n = at * vr, .row = vr },
+@@ -362,15 +358,66 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             try std.testing.expectEqual(@as(u64, bytesKv(8, .full, .fp8, null) - tail_bytes), layout.tail(8, .fp8));
+         }
+ 
++        test "a half-head fp8 state halves the model attention rows while keeping the head's whole" {
++            try std.testing.expectEqual(@as(usize, 12 * (528 + 256)), bytesKv(1, .half, .fp8, null) - bytesKv(0, .half, .fp8, null));
++            try std.testing.expectEqual(@as(usize, 12 * (528 + 256) + (1056 + 256)), bytesKv(1, .half, .fp8, .fp8) - bytesKv(0, .half, .fp8, .fp8));
++            try std.testing.expectEqual(@as(usize, 12 * (528 + 256) + (2048 + 256)), bytesKv(1, .half, .fp8, .bf16) - bytesKv(0, .half, .fp8, .bf16));
++            for ([_]usize{ 0, 1, 4, 4096 }) |at| {
++                try std.testing.expectEqual(bytes(at, true, .half), bytesKv(at, .half, .bf16, .bf16));
++                try std.testing.expectEqual(at * (2048 - 1056), bytesKv(at, .half, .fp8, .bf16) - bytesKv(at, .half, .fp8, .fp8));
++            }
++            const o = orderKv(8, .half, .fp8, .fp8);
++            try std.testing.expectEqual(@as(usize, 272), o.p[2].row);
++            try std.testing.expectEqual(@as(usize, 256), o.p[3].row);
++            try std.testing.expectEqual(@as(usize, 2 * 272), o.p[7].row);
++            try std.testing.expectEqual(@as(usize, 2 * 256), o.p[8].row);
++            var sum: usize = 0;
++            for (o.p[0..o.len]) |p| sum += p.layers * p.n;
++            try std.testing.expectEqual(bytesKv(8, .half, .fp8, .fp8), sum);
++            const ob = orderKv(8, .half, .fp8, .bf16);
++            try std.testing.expectEqual(@as(usize, 2 * 512), ob.p[7].row);
++            try std.testing.expectEqual(@as(usize, 2 * 512), ob.p[8].row);
++            try std.testing.expectEqual(@as(u64, bytesKv(8, .half, .fp8, null) - tail_bytes), layout.tailKv(8, .half, .fp8));
++
++            const Fake = struct {
++                var last_alloc: usize = 0;
++                fn alloc(out: *u64, n: usize) callconv(.c) c_int {
++                    last_alloc = n;
++                    out.* = 0x1000;
++                    return 0;
++                }
++                fn free(_: u64) callconv(.c) c_int {
++                    return 0;
++                }
++                fn drain(_: cuda.abi.Stream) callconv(.c) c_int {
++                    return 0;
++                }
++            };
++            var driver: cuda.Driver = undefined;
++            driver.api.cuMemAlloc_v2 = Fake.alloc;
++            driver.api.cuMemFree_v2 = Fake.free;
++            driver.api.cuStreamSynchronize = Fake.drain;
++            const stream: cuda.Stream = .{ .d = &driver, .handle = null };
++            for ([_]?Kv{ null, .fp8, .bf16 }) |hkv| {
++                const s = try prepare(std.testing.allocator, &driver, 8, .{ 1, 2 }, .half, .fp8, hkv);
++                defer drop(std.testing.allocator, stream, s);
++                try std.testing.expectEqual(bytesKv(8, .half, .fp8, hkv), Fake.last_alloc);
++                try std.testing.expect(s.heads.eql(.half));
++                try std.testing.expectEqual(Kv.fp8, s.kv);
++                try std.testing.expectEqual(hkv != null, s.head);
++                try std.testing.expectEqual(hkv orelse .bf16, s.head_kv);
++            }
++        }
++
+         test "a state of one cache format restores into no sequence of the other" {
+             var driver: cuda.Driver = undefined;
+             const stream: cuda.Stream = .{ .d = &driver, .handle = null };
+-            for ([_][2]Kv{ .{ .bf16, .fp8 }, .{ .fp8, .bf16 } }) |pair| {
+-                const kept: Snap = .{ .buf = .{ .d = &driver, .ptr = 0x100, .len = 1, .borrowed = true }, .at = 1, .history = .{ 0, 0 }, .head = false, .kv = pair[0] };
+-                var seq: prompt.Seq = .{ .heads = .full, .kv = pair[1], .conv = &.{}, .state = &.{}, .kc = &.{}, .vc = &.{}, .ikc = &.{}, .pooled = &.{}, .tail = .{ .d = &driver, .ptr = 0, .len = 0 }, .history = .{ 0, 0 }, .fed = 0, .logits = &.{}, .cap = 8 };
++            for ([_]Heads{ .full, .half }) |h| for ([_][2]Kv{ .{ .bf16, .fp8 }, .{ .fp8, .bf16 } }) |pair| {
++                const kept: Snap = .{ .buf = .{ .d = &driver, .ptr = 0x100, .len = 1, .borrowed = true }, .at = 1, .history = .{ 0, 0 }, .head = false, .heads = h, .kv = pair[0] };
++                var seq: prompt.Seq = .{ .heads = h, .kv = pair[1], .conv = &.{}, .state = &.{}, .kc = &.{}, .vc = &.{}, .ikc = &.{}, .pooled = &.{}, .tail = .{ .d = &driver, .ptr = 0, .len = 0 }, .history = .{ 0, 0 }, .fed = 0, .logits = &.{}, .cap = 8 };
+                 try std.testing.expectError(error.KvFormat, restore(stream, &seq, null, &kept));
+                 try std.testing.expectEqual(@as(usize, 0), seq.fed);
+-            }
++            };
+         }
+     };
+ }
+diff --git a/zig/src/native/cuda_flashnext_kv8_test.zig b/zig/src/native/cuda_flashnext_kv8_test.zig
+index c674f99a6..a3fc74abf 100644
+--- a/zig/src/native/cuda_flashnext_kv8_test.zig
++++ b/zig/src/native/cuda_flashnext_kv8_test.zig
+@@ -91,3 +91,22 @@ test "the MTP head's cache stays bf16 under fp8 main caches while the stream fit
+     while (mtp.headFormat(.fp8, cap, full, draft_ids, chunk, .full) == .fp8) cap -= 1024;
+     try std.testing.expect(cap * 20 > full * 18);
+ }
++
++test "tp=2 half-head fp8 stream sizing: model layers halve KV while MTP head stays full" {
++    const mtp = flashnext.mtp;
++    const prompt = flashnext.prompt;
++    const bf_half = flashnext.lanes_load.streamBytesFor(.bf16, window, draft_ids, chunk, false, .half);
++    const f8_half = flashnext.lanes_load.streamBytesFor(.fp8, window, draft_ids, chunk, false, .half);
++    // 12 model layers at .half (1024 -> 528) plus 1 full MTP head (2048 -> 1056)
++    try std.testing.expectEqual(@as(usize, 12 * window * (1024 - 528) + window * (2048 - 1056)), bf_half - f8_half);
++    // rank 1 has no MTP head (tp_head = true charges 1 draft row for rollback buffers, still full head KV)
++    const f8_rank1 = flashnext.lanes_load.streamBytesFor(.fp8, window, null, chunk, true, .half);
++    try std.testing.expectEqual(@as(usize, (draft_ids - 1) * 2), f8_half - f8_rank1);
++    // without drafts, only the half-head sequence
++    try std.testing.expectEqual(prompt.seqBytesFor(.fp8, window, .half), flashnext.lanes_load.streamBytesFor(.fp8, window, null, chunk, false, .half));
++    // family admission allows --tp 2 --kv-cache fp8 on Flash Next
++    try std.testing.expect(refusals.family(F, .{ .dir = "d", .model_type = F.model_type, .tp = 2, .kv8 = true }) == null);
++    // headFormat under .half keeps bf16 head for shorter streams and switches to fp8 at full window
++    try std.testing.expectEqual(flashnext.kv_format.Kv.bf16, mtp.headFormat(.fp8, 65536, window + 16, draft_ids, chunk, .half));
++    try std.testing.expectEqual(flashnext.kv_format.Kv.fp8, mtp.headFormat(.fp8, window + 16, window + 16, draft_ids, chunk, .half));
++}
+diff --git a/zig/tests/cuda/flashnext_kv8_tests.zig b/zig/tests/cuda/flashnext_kv8_tests.zig
+index 03b261a33..6b37924a1 100644
+--- a/zig/tests/cuda/flashnext_kv8_tests.zig
++++ b/zig/tests/cuda/flashnext_kv8_tests.zig
+@@ -60,8 +60,8 @@ fn prep(r: *Rig, g: *const flash.Glue) !void {
+     try g.attnPrep(r.s, dp, dpos, dqw, dkw, diw, dinv, q_b, kc_b, vc_b, iq_b, ikc_b, eps, rows, .full, .{});
+     const q_8 = try r.out(rows * q_heads * head_dim * 2);
+     const iq_8 = try r.out(rows * index_heads * index_dim * 2);
+-    const kc_8 = try r.out(cap * kvf.Kv.fp8.keyRow());
+-    const vc_8 = try r.out(cap * kvf.Kv.fp8.valueRow());
++    const kc_8 = try r.out(cap * kvf.Kv.fp8.keyRow(.full));
++    const vc_8 = try r.out(cap * kvf.Kv.fp8.valueRow(.full));
+     const ikc_8 = try r.out(cap * index_dim * 2);
+     try g.attnPrepKv8(r.s, dp, dpos, dqw, dkw, diw, dinv, q_8, kc_8, vc_8, iq_8, ikc_8, eps, rows, .full, .{});
+ 
+@@ -71,8 +71,8 @@ fn prep(r: *Rig, g: *const flash.Glue) !void {
+ 
+     const kb = try r.back(u16, kc_b, cap * kv_heads * head_dim);
+     const vb = try r.back(u16, vc_b, cap * kv_heads * head_dim);
+-    const k8 = try r.back(u8, kc_8, cap * kvf.Kv.fp8.keyRow());
+-    const v8 = try r.back(u8, vc_8, cap * kvf.Kv.fp8.valueRow());
++    const k8 = try r.back(u8, kc_8, cap * kvf.Kv.fp8.keyRow(.full));
++    const v8 = try r.back(u8, vc_8, cap * kvf.Kv.fp8.valueRow(.full));
+     var k: [head_dim]f32 = undefined;
+     var v: [head_dim]f32 = undefined;
+     var want_k: [key_stride]u8 = undefined;
+-- 
+2.43.0
+

@@ -72,6 +72,9 @@ third-party notices that go with it (TensorFold's MIT and Apache-2.0 notices, Zi
   [#6](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Dual-DGX-Sparks-TensorFold/issues/6)) were written by Drake Lu
   ([xinlu8439](https://github.com/xinlu8439)), with their regression tests, in those issues; jeff-defuser
   ([jeff-defuser](https://github.com/jeff-defuser)) confirmed `0010` on a second setup.
+- **`upstream-v142/`** (opt-in): its patches `0001`, `0003`–`0011`, its Dockerfile and scripts were contributed in a
+  pull request; `0002` is rebased from MiaAI-Lab's single-Spark recipe PR #94 (FP8 KV cache). It runs on upstream
+  [TensorFold](https://github.com/ashhart/TensorFold) `v1.4.2` by Ash Hart and the TensorFold contributors.
 
 ## Runtime stack
 

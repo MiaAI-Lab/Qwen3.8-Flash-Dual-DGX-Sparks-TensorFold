@@ -1,6 +1,8 @@
 # lab and per-machine files, never part of the repository
 work/
 scripts/local.sh
+upstream-v142/dual.env
+upstream-v142/tensorfold/
 .env
 .claude/
 AGENTS.md

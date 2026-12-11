@@ -1,0 +1,698 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qwen38-tp2 <qwen38-tp2@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:28:59 +0100
+Subject: [PATCH 09/10] feat(flashnext): local MoE slot reduction and
+ row-parallel TP=2 out/shared projections (rebased on v1.4.2)
+
+---
+ zig/src/cuda/qmmf.zig                         |   2 +-
+ zig/src/cuda/qmmf_test.zig                    |   3 +
+ .../families/flashnext/cuda_dense_split.zig   |  44 +++++++-
+ .../families/flashnext/cuda_mixed_experts.zig |  18 +++-
+ .../families/flashnext/cuda_moe_exchange.zig  |  17 ++-
+ .../flashnext/cuda_moe_exchange_test.zig      |  34 +++++-
+ .../families/flashnext/cuda_moe_native.zig    |  35 +++---
+ .../families/flashnext/cuda_prompt_load.zig   |  17 +--
+ .../families/flashnext/cuda_rank_engine.zig   |  10 +-
+ .../families/flashnext/cuda_shared_split.zig  |  19 ++--
+ .../families/flashnext/cuda_split_lane.zig    |  18 +++-
+ .../flashnext/cuda_split_lane_test.zig        | 101 +++++++++++++++++-
+ zig/src/families/flashnext/cuda_tfq3.zig      |  26 ++++-
+ zig/src/platform/environment.zig              |   2 +
+ .../platform/environment_flashnext_test.zig   |   6 +-
+ 15 files changed, 291 insertions(+), 61 deletions(-)
+
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 785eab47e..d28a39606 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -178,7 +178,7 @@ pub fn promptSymbol(comptime out: Out, comptime fused: bool) [:0]const u8 {
+ /// Large FP4, MXFP8 and BF16 grids use 128x128 prompt tiles; packed rows align to 128 columns.
+ pub fn promptEligible(m: usize, w: Weight) bool {
+     return m >= prompt_rows and (w.mode == .bf16 or w.mode == .mxfp8 or w.mode == .fp4) and w.n >= 128 and
+-        (w.k >= 512 or (w.n == 10240 and w.k == 320)) and w.npad % 128 == 0;
++        (w.k >= 512 or (w.k == 320 and (w.n == 10240 or w.n == 2560))) and w.npad % 128 == 0;
+ }
+ 
+ const narrow8_bm64_shared: u32 = 3 * 9216;
+diff --git a/zig/src/cuda/qmmf_test.zig b/zig/src/cuda/qmmf_test.zig
+index 16bc471bd..f27f3572e 100644
+--- a/zig/src/cuda/qmmf_test.zig
++++ b/zig/src/cuda/qmmf_test.zig
+@@ -93,6 +93,9 @@ test "large BF16 tiles preserve pinned slices and leave decode and other formats
+     const hc_up: Weight = .{ .mode = .bf16, .codes = 0, .scales = 0, .n = 10240, .k = 320, .npad = 10240 };
+     try std.testing.expect(promptEligible(512, hc_up));
+     try std.testing.expect(!promptEligible(511, hc_up));
++    const shared_down: Weight = .{ .mode = .bf16, .codes = 0, .scales = 0, .n = 2560, .k = 320, .npad = 2560 };
++    try std.testing.expect(promptEligible(512, shared_down));
++    try std.testing.expect(!promptEligible(511, shared_down));
+     var narrow_up = hc_up;
+     narrow_up.n = 5120;
+     narrow_up.npad = 5120;
+diff --git a/zig/src/families/flashnext/cuda_dense_split.zig b/zig/src/families/flashnext/cuda_dense_split.zig
+index a48a15999..5dd915c1e 100644
+--- a/zig/src/families/flashnext/cuda_dense_split.zig
++++ b/zig/src/families/flashnext/cuda_dense_split.zig
+@@ -36,6 +36,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             return environment.read(bool, "TF_FLASHNEXT_SPLIT_DENSE", true);
+         }
+ 
++        /// TF_FLASHNEXT_ROW_PARALLEL: unset, blank or 1 cuts out_proj/o_proj and shared_expert.down_proj along input columns (K);
++        /// 0 cuts along output rows (N).
++        pub fn rowParallel() !bool {
++            return environment.read(bool, "TF_FLASHNEXT_ROW_PARALLEL", true);
++        }
++
++        pub fn rowParallelEnabled() bool {
++            return rowParallel() catch true;
++        }
++
+         /// At two ranks with the setting on, a checkpoint whose deciders are BF16 splits.
+         pub fn applies(store: anytype, world: usize) !bool {
+             if (world != 2 or !try enabled()) return false;
+@@ -61,7 +71,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+ 
+         /// How the split cuts a checkpoint projection by its name; null: kept whole on every rank.
+         pub fn axisOf(name: []const u8) ?Axis {
+-            for ([_][]const u8{ ".linear_attn.out_proj.weight", ".self_attn.o_proj.weight", ".mlp.shared_expert.gate_proj.weight", ".mlp.shared_expert.up_proj.weight", ".mlp.shared_expert.down_proj.weight" }) |suffix| {
++            return axisOfFor(name, rowParallelEnabled());
++        }
++
++        pub fn axisOfFor(name: []const u8, row_parallel: bool) ?Axis {
++            for ([_][]const u8{ ".linear_attn.out_proj.weight", ".self_attn.o_proj.weight", ".mlp.shared_expert.down_proj.weight" }) |suffix| {
++                if (std.mem.endsWith(u8, name, suffix)) return if (row_parallel) .cols else .rows;
++            }
++            for ([_][]const u8{ ".mlp.shared_expert.gate_proj.weight", ".mlp.shared_expert.up_proj.weight" }) |suffix| {
+                 if (std.mem.endsWith(u8, name, suffix)) return .rows;
+             }
+             return null;
+@@ -243,17 +260,34 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             try std.testing.expectError(error.UnevenHeadSplit, headBytes(root ++ ".A_log", gates, 3));
+         }
+ 
+-        test "the split cuts output rows for mixer and shared projections" {
+-            try std.testing.expectEqual(Axis.rows, axisOf("model.language_model.layers.0.linear_attn.out_proj.weight").?);
+-            try std.testing.expectEqual(Axis.rows, axisOf("model.language_model.layers.3.self_attn.o_proj.weight").?);
++        test "the split cuts input columns for out/down under rowParallel and output rows when disabled" {
++            const env = @import("sys").env;
++            defer _ = env.unsetenv("TF_FLASHNEXT_ROW_PARALLEL");
++            _ = env.unsetenv("TF_FLASHNEXT_ROW_PARALLEL");
++            try std.testing.expect(try rowParallel());
++            try std.testing.expect(rowParallelEnabled());
++            try std.testing.expectEqual(Axis.cols, axisOf("model.language_model.layers.0.linear_attn.out_proj.weight").?);
++            try std.testing.expectEqual(Axis.cols, axisOf("model.language_model.layers.3.self_attn.o_proj.weight").?);
++            try std.testing.expectEqual(Axis.rows, axisOf("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight").?);
++            try std.testing.expectEqual(Axis.rows, axisOf("model.language_model.layers.0.mlp.shared_expert.up_proj.weight").?);
++            try std.testing.expectEqual(Axis.cols, axisOf("model.language_model.layers.0.mlp.shared_expert.down_proj.weight").?);
+             try std.testing.expectEqual(@as(?Axis, null), axisOf("model.language_model.layers.0.linear_attn.in_proj_qkv.weight"));
+             try std.testing.expectEqual(@as(?Axis, null), axisOf("model.language_model.layers.0.linear_attn.out_proj.weight_scale"));
+             try std.testing.expectEqual(@as(?Axis, null), axisOf("model.language_model.layers.0.mlp.gate.weight"));
+-            try std.testing.expectEqual(@as(u64, 1280 * 6144 * 2), try residentBytes(2560, 6144, .rows, 2));
++            _ = env.setenv("TF_FLASHNEXT_ROW_PARALLEL", "0", 1);
++            try std.testing.expect(!(try rowParallel()));
++            try std.testing.expect(!rowParallelEnabled());
++            try std.testing.expectEqual(Axis.rows, axisOf("model.language_model.layers.0.linear_attn.out_proj.weight").?);
++            try std.testing.expectEqual(Axis.rows, axisOf("model.language_model.layers.3.self_attn.o_proj.weight").?);
+             for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |name| {
+                 var buf: [160]u8 = undefined;
+                 try std.testing.expectEqual(Axis.rows, axisOf(try std.fmt.bufPrint(&buf, "model.language_model.layers.0.mlp.shared_expert.{s}.weight", .{name})).?);
+             }
++            _ = env.setenv("TF_FLASHNEXT_ROW_PARALLEL", "on", 1);
++            try std.testing.expectError(error.InvalidEnvironment, rowParallel());
++            try std.testing.expectEqual(try residentBytes(2560, 6144, .rows, 2), try residentBytes(2560, 6144, .cols, 2));
++            try std.testing.expectEqual(try residentBytes(2560, 640, .rows, 2), try residentBytes(2560, 640, .cols, 2));
++            try std.testing.expectEqual(@as(u64, 1280 * 6144 * 2), try residentBytes(2560, 6144, .rows, 2));
+             try std.testing.expectEqual(@as(u64, 384 * 2560 * 2), try residentBytes(640, 2560, .rows, 2));
+             try std.testing.expectEqual(@as(u64, 2560 * 320 * 2), try residentBytes(2560, 640, .cols, 2));
+             try std.testing.expectEqual(@as(u64, 2560 * 6144 * 2), try residentBytes(2560, 6144, .cols, 1));
+diff --git a/zig/src/families/flashnext/cuda_mixed_experts.zig b/zig/src/families/flashnext/cuda_mixed_experts.zig
+index b9e3ebe32..947e843df 100644
+--- a/zig/src/families/flashnext/cuda_mixed_experts.zig
++++ b/zig/src/families/flashnext/cuda_mixed_experts.zig
+@@ -46,7 +46,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             }
+         };
+ 
++        pub fn sharedCut(n: usize, k: usize, world: usize, rank: usize, down: bool, row_parallel: bool) !struct { axis: projections.Axis, cut: routed.Cut } {
++            if (down and row_parallel and k % world == 0 and (k / world) % 64 == 0) {
++                return .{ .axis = .cols, .cut = try routed.Cut.init(k, world, rank) };
++            }
++            return .{ .axis = .rows, .cut = try routed.Cut.init(n, world, rank) };
++        }
++
+         pub fn load(a: std.mem.Allocator, d: *cuda.Driver, stream: cuda.Stream, store: *wt.Store, prefix: []const u8, world: usize, rank: usize, split: bool, bf16: bool) !Owned {
++            return loadSplit(a, d, stream, store, prefix, world, rank, split, bf16, false);
++        }
++
++        pub fn loadSplit(a: std.mem.Allocator, d: *cuda.Driver, stream: cuda.Stream, store: *wt.Store, prefix: []const u8, world: usize, rank: usize, split: bool, bf16: bool, row_parallel: bool) !Owned {
+             var e = if (bf16) try routed.loadBf16(d, stream, store, prefix, world, rank) else try routed.load(a, d, store, prefix, world, rank);
+             errdefer e.free();
+             var shared: [3]wt.Q4 = @splat(wt.Q4.empty(d));
+@@ -64,7 +75,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     const n = if (i == 2) wt.dims else width;
+                     const k = if (i == 2) width else wt.dims;
+                     const key = try std.fmt.bufPrint(&buf, "{s}.shared_expert.{s}", .{ prefix, name });
+-                    shared[i] = if (split) try projections.loadCut(a, d, store, key, n, k, try routed.Cut.init(n, world, rank), .rows) else try projections.load(a, d, store, key, n, k);
++                    if (split) {
++                        const sc = try sharedCut(n, k, world, rank, i == 2, row_parallel);
++                        shared[i] = try projections.loadCut(a, d, store, key, n, k, sc.cut, sc.axis);
++                    } else {
++                        shared[i] = try projections.load(a, d, store, key, n, k);
++                    }
+                     if (shared[i].native == null) return error.UnsupportedQuantization;
+                 }
+             }
+diff --git a/zig/src/families/flashnext/cuda_moe_exchange.zig b/zig/src/families/flashnext/cuda_moe_exchange.zig
+index 1ad2c3b0a..8b62d7972 100644
+--- a/zig/src/families/flashnext/cuda_moe_exchange.zig
++++ b/zig/src/families/flashnext/cuda_moe_exchange.zig
+@@ -21,9 +21,22 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             return share(n, 2, 0)[1];
+         }
+ 
+-        /// Rows of y the clear spans: a split pass's two blocks, else the pass's own.
++        /// Local MoE slot reduction before one FP32 all-reduce (default on; TF_FLASHNEXT_LOCAL_MOE_SUM=0 keeps slot all-reduce / row-split exchange).
++        pub fn localSum() bool {
++            return @import("sys").environment.read(bool, "TF_FLASHNEXT_LOCAL_MOE_SUM", true) catch true;
++        }
++
++        /// Rows of y the clear spans: a split pass's two blocks when localSum is off, else the pass's own.
+         pub fn clearedRows(world: usize, n: usize) usize {
+-            return if (rowSplit(world, n)) 2 * block(n) else n;
++            return if (!localSum() and rowSplit(world, n)) 2 * block(n) else n;
++        }
++
++        /// Each rank sums its disjoint routed slots and shared slot locally into moe_f32, then all-reduces [n, dims].
++        pub fn runLocal(pass: anytype, c: anytype, n: usize) !void {
++            const s = pass.s;
++            try moe.sumSlots(pass, 0, n);
++            try c.sum(pass.stream, s.moe_f32, n * dims);
++            pass.pending_f32 = true;
+         }
+ 
+         /// y's slots, a rank's values and the other's +0, to their fp32 sum.
+diff --git a/zig/src/families/flashnext/cuda_moe_exchange_test.zig b/zig/src/families/flashnext/cuda_moe_exchange_test.zig
+index f49ca2afc..eb0e0d9b2 100644
+--- a/zig/src/families/flashnext/cuda_moe_exchange_test.zig
++++ b/zig/src/families/flashnext/cuda_moe_exchange_test.zig
+@@ -115,8 +115,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             }
+         }
+ 
+-        test "the ranks' rows cover a split pass once, in blocks that pad at most the scratch's one spare row" {
++        test "the ranks' rows cover a split pass once, in blocks that pad at most the scratch's one spare row when localSum is off" {
++            const env = @import("sys").env;
++            defer _ = env.unsetenv("TF_FLASHNEXT_LOCAL_MOE_SUM");
++            _ = env.unsetenv("TF_FLASHNEXT_LOCAL_MOE_SUM");
++            try expect(exchange.localSum());
+             var n: usize = mtp.round_rows + 1;
++            while (n <= batch.max_chunk) : (n += if (n < 600) 1 else 997) {
++                try expectEqual(n, exchange.clearedRows(2, n));
++            }
++            _ = env.setenv("TF_FLASHNEXT_LOCAL_MOE_SUM", "0", 1);
++            try expect(!exchange.localSum());
++            n = mtp.round_rows + 1;
+             while (n <= batch.max_chunk) : (n += if (n < 600) 1 else 997) {
+                 const h = exchange.block(n);
+                 const r0 = cuda.rank_scatter.share(n, 2, 0);
+@@ -127,6 +137,28 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             try expectEqual(@as(usize, 2 * 8192), exchange.clearedRows(2, batch.max_chunk));
+         }
+ 
++        test "local MoE reduction sums all local slots into moe_f32 before one FP32 all-reduce and sets pending_f32" {
++            var d: cuda.Driver = undefined;
++            d.api.cuLaunchKernel = Fake.launch;
++            const bufs: Bufs = .{};
++            for ([_]usize{ 0, 1 }) |rank| for ([_]usize{ 1, 64, 65, 3072 }) |n| {
++                var pair: [2]c_int = .{ -1, -1 };
++                var c = try collective(&pair, rank, 1000);
++                defer close(pair);
++                var pass: Pass = .{ .s = &bufs, .k = .{ .moe_sum = .{ .d = &d, .handle = @ptrFromInt(1) } }, .stream = .{ .d = &d, .handle = null } };
++                Fake.reset();
++                try exchange.runLocal(&pass, &c, n);
++                try expectEqual(@as(usize, 2), Fake.len);
++                const k = Fake.calls[0];
++                try expect(k.kind == .launch);
++                try expectEqual([6]u32{ @intCast(n), dims / 256, 1, 256, 1, 1 }, k.grid);
++                try expectEqual([5]u64{ bufs.y, bufs.wts, bufs.moe_f32, dims, slots }, k.args);
++                const ar = Fake.calls[1];
++                try expect(ar.kind == .reduce and ar.f32 and ar.send == bufs.moe_f32 and ar.recv == bufs.moe_f32 and ar.count == n * dims);
++                try expect(pass.pending_f32 and !c.failed and Fake.aborts == 0);
++            };
++        }
++
+         test "a split pass reduce-scatters its rank's block in place, sums that block's rows and gathers the sums in place" {
+             var d: cuda.Driver = undefined;
+             d.api.cuLaunchKernel = Fake.launch;
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index 719539888..7a686cb87 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -29,12 +29,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 const sc = try cuda.exl3_experts.fusedScratch(s.exl3_scratch, el.layer, n, s.slots);
+                 try ek.runWith(self.stream, el.layer, s.mixed, dims, .bf16, picks, 0, n, 0, sc, s.y, .{ .router = &self.k.router, .plan = plan, .tile = tile });
+                 if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+-                if (native.world != 1) {
+-                    const collective = self.m.collective orelse return error.TensorParallelUnavailable;
+-                    if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+-                    try collective.sum(self.stream, s.y, pairs * dims);
+-                }
+-                return;
++                return finishCollective(self, native, n, pairs);
+             }
+             if (native.tfq5) |*tl| {
+                 const tk = if (self.k.tfq5) |*t| t else return error.UnsupportedQuantization;
+@@ -58,12 +53,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 if (sx == null) {
+                     if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+                 }
+-                if (native.world != 1) {
+-                    const collective = self.m.collective orelse return error.TensorParallelUnavailable;
+-                    if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+-                    try collective.sum(self.stream, s.y, pairs * dims);
+-                }
+-                return;
++                return finishCollective(self, native, n, pairs);
+             }
+             if (native.tfq3) |*tl| {
+                 const tk = if (self.k.tfq3) |*t| t else return error.UnsupportedQuantization;
+@@ -82,12 +72,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     try tk.moe(self.stream, tl.layer, s.mixed, dims, picks, sl, s.y, sl, n, sl - 1, 0.0, 1, true);
+                 }
+                 if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+-                if (native.world != 1) {
+-                    const collective = self.m.collective orelse return error.TensorParallelUnavailable;
+-                    if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+-                    try collective.sum(self.stream, s.y, pairs * dims);
+-                }
+-                return;
++                return finishCollective(self, native, n, pairs);
+             }
+             const owned = &native.experts;
+             // Last id is skipped by routed kernels; at one rank the opt-in leaves it out of the routed plan.
+@@ -121,11 +106,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 else => return error.UnsupportedQuantization,
+             }
+             if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+-            if (native.world != 1) {
+-                const collective = self.m.collective orelse return error.TensorParallelUnavailable;
+-                if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+-                try collective.sum(self.stream, s.y, pairs * dims);
+-            }
++            return finishCollective(self, native, n, pairs);
++        }
++
++        fn finishCollective(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize) !void {
++            if (native.world == 1) return;
++            const collective = self.m.collective orelse return error.TensorParallelUnavailable;
++            if (native.world == 2 and exchange.localSum()) return exchange.runLocal(self, collective, n);
++            if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
++            try collective.sum(self.stream, self.s.y, pairs * dims);
+         }
+ 
+         /// Rank 0 down/sharedScatter write every MoE slot; other ranks need y cleared for the rank sum.
+diff --git a/zig/src/families/flashnext/cuda_prompt_load.zig b/zig/src/families/flashnext/cuda_prompt_load.zig
+index e6563eb65..ce30dc04d 100644
+--- a/zig/src/families/flashnext/cuda_prompt_load.zig
++++ b/zig/src/families/flashnext/cuda_prompt_load.zig
+@@ -287,9 +287,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, pack_idx_fn: ?cuda.Function, base: []const u8, linear: bool, with_ple: bool, world: usize, rank: usize, pocket: ?*Pocket) !Layer {
+             // decided before any view is held: deciding maps layer 0's shard
+             const heads = try dense_split.heads(store, world);
+-            const cut: ?Cut = if (!heads.eql(.full)) try Cut.init(dims, world, rank) else null;
++            const split = !heads.eql(.full);
++            const row_parallel = split and try dense_split.rowParallel();
++            const out_axis: projections.Axis = if (row_parallel) .cols else .rows;
++            const cut: ?Cut = if (split) try Cut.init(if (row_parallel) out_k else dims, world, rank) else null;
+             // the rank's place among the heads' holders: 0 when one rank holds them all
+-            const at: usize = if (cut != null) rank else 0;
++            const at: usize = if (split) rank else 0;
+             var buf: [200]u8 = undefined;
+             var base_buf: [80]u8 = undefined;
+             @memcpy(base_buf[0..base.len], base);
+@@ -366,7 +369,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     proj_q = try projections.loadStitchedCut(gpa, driver, store, lp, &heads_cut.delta_parts, &st.ranges, st.n, dims, st.sk);
+                 } else proj_q = try projections.loadStitched(gpa, driver, store, lp, &heads_cut.delta_parts, gdn.proj_width, dims);
+                 const out_name = try std.fmt.bufPrint(&buf, "{s}.out_proj", .{lp});
+-                out_q = if (cut) |c| try projections.loadCut(gpa, driver, store, out_name, dims, gdn.value_dim, c, .rows) else try projections.load(gpa, driver, store, out_name, dims, gdn.value_dim);
++                out_q = if (cut) |c| try projections.loadCut(gpa, driver, store, out_name, dims, gdn.value_dim, c, out_axis) else try projections.load(gpa, driver, store, out_name, dims, gdn.value_dim);
+                 const conv = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.conv1d.weight", .{lp}));
+                 if (conv.bytes.len != gdn.conv_dim * gdn.taps * 2) return error.UnexpectedTensor;
+                 if (cut != null) {
+@@ -394,7 +397,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     proj_q = try projections.loadStitchedCut(gpa, driver, store, ap, &heads_cut.attention_parts, &st.ranges, st.n, dims, st.sk);
+                 } else proj_q = try projections.loadStitched(gpa, driver, store, ap, &heads_cut.attention_parts, proj_n, dims);
+                 const out_name = try std.fmt.bufPrint(&buf, "{s}.o_proj", .{ap});
+-                out_q = if (cut) |c| try projections.loadCut(gpa, driver, store, out_name, dims, out_k, c, .rows) else try projections.load(gpa, driver, store, out_name, dims, out_k);
++                out_q = if (cut) |c| try projections.loadCut(gpa, driver, store, out_name, dims, out_k, c, out_axis) else try projections.load(gpa, driver, store, out_name, dims, out_k);
+                 const qn = try store.normScale(gpa, try store.tensor(try std.fmt.bufPrint(&buf, "{s}.q_norm.weight", .{ap})));
+                 defer gpa.free(qn);
+                 const kn = try store.normScale(gpa, try store.tensor(try std.fmt.bufPrint(&buf, "{s}.k_norm.weight", .{ap})));
+@@ -444,11 +447,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             const fused_bf16 = flashnext_geom.isQwen4Moe(S) and store.has(try std.fmt.bufPrint(&buf, "{s}.experts.gate_up_proj", .{mlp_root}));
+             if (@import("cuda_tfq3.zig").NS(S).layerFile(gpa, store.io, store.dir, root)) |tffpw_path| {
+                 defer gpa.free(tffpw_path);
+-                native_experts = try @import("cuda_tfq3.zig").NS(S).loadMixedRank(gpa, driver, store, mlp_root, tffpw_path, try @import("cuda_tfq3.zig").NS(S).expectedLayer(root), world, rank, cut != null);
++                native_experts = try @import("cuda_tfq3.zig").NS(S).loadMixedRankSplit(gpa, driver, store, mlp_root, tffpw_path, try @import("cuda_tfq3.zig").NS(S).expectedLayer(root), world, rank, split, row_parallel);
+             } else if (store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.trellis", .{mlp_root}))) {
+-                native_experts = try @import("cuda_exl3.zig").NS(S).loadMixedRank(gpa, driver, store, mlp_root, world, rank, cut != null);
++                native_experts = try @import("cuda_exl3.zig").NS(S).loadMixedRank(gpa, driver, store, mlp_root, world, rank, split);
+             } else if (fused_bf16 or store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.weight", .{mlp_root}))) {
+-                native_experts = try mixed.load(gpa, driver, stream.*, store, mlp_root, world, rank, cut != null, fused_bf16);
++                native_experts = try mixed.loadSplit(gpa, driver, stream.*, store, mlp_root, world, rank, split, fused_bf16, row_parallel);
+             } else {
+                 if (world != 1 or rank != 0) return error.UnsupportedQuantization;
+                 const legacy = legacy_block: {
+diff --git a/zig/src/families/flashnext/cuda_rank_engine.zig b/zig/src/families/flashnext/cuda_rank_engine.zig
+index cb64ee7bd..3a8cbe1d1 100644
+--- a/zig/src/families/flashnext/cuda_rank_engine.zig
++++ b/zig/src/families/flashnext/cuda_rank_engine.zig
+@@ -27,6 +27,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             max_images: u64 = 0,
+             dense_split: u64 = 0,
+             kv8: u64 = 0,
++            row_parallel: u64 = 0,
++            local_moe_sum: u64 = 0,
+         };
+ 
+         fn fileHash(io: std.Io, path: []const u8) ![32]u8 {
+@@ -48,7 +50,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             defer a.free(index);
+             const program = try std.process.executablePathAlloc(io, a);
+             defer a.free(program);
+-            return .{ .config = try fileHash(io, config), .index = try fileHash(io, index), .program = try fileHash(io, program), .checkpoint = checkpoint, .context = context, .chunk = chunk, .decode_graph = @intFromBool(@import("cuda_round_graph.zig").NS(S).enabled()), .head_sharded = @intFromBool(try @import("cuda_head.zig").enabled()), .dense_split = @intFromBool(try @import("cuda_dense_split.zig").NS(S).appliesDir(a, io, dir, 2)) };
++            return .{ .config = try fileHash(io, config), .index = try fileHash(io, index), .program = try fileHash(io, program), .checkpoint = checkpoint, .context = context, .chunk = chunk, .decode_graph = @intFromBool(@import("cuda_round_graph.zig").NS(S).enabled()), .head_sharded = @intFromBool(try @import("cuda_head.zig").enabled()), .dense_split = @intFromBool(try @import("cuda_dense_split.zig").NS(S).appliesDir(a, io, dir, 2)), .row_parallel = @intFromBool(try @import("cuda_dense_split.zig").NS(S).rowParallel()), .local_moe_sum = @intFromBool(@import("cuda_moe_exchange.zig").NS(S).localSum()) };
+         }
+ 
+         /// How long a rank waits for its peer: a minute, or 30 while hashing.
+@@ -489,6 +491,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             other = base;
+             other.kv8 = 1;
+             try std.testing.expect(!sameIdentity(base, other));
++            other = base;
++            other.row_parallel = 1;
++            try std.testing.expect(!sameIdentity(base, other));
++            other = base;
++            other.local_moe_sum = 1;
++            try std.testing.expect(!sameIdentity(base, other));
+         }
+ 
+         test "rank operations refuse invalid geometry and unsupported hooks before execution" {
+diff --git a/zig/src/families/flashnext/cuda_shared_split.zig b/zig/src/families/flashnext/cuda_shared_split.zig
+index 6bb2dd6c1..3a7883dc4 100644
+--- a/zig/src/families/flashnext/cuda_shared_split.zig
++++ b/zig/src/families/flashnext/cuda_shared_split.zig
+@@ -17,15 +17,20 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             try self.k.projectionMatmul(self.stream, s.mixed, dims, n, native.shared[1], s.shared_up, s.native_part, .bf16);
+             try glue.sharedSwiGLU(self.stream, s.shared_gate, s.shared_up, s.shared_act, n, width);
+             var input = s.shared_act;
+-            if (native.split_shared) {
+-                const c = self.m.collective orelse return error.TensorParallelUnavailable;
+-                try c.gather(self.stream, input, s.rank_gather, n * width);
+-                // one row: the ranks' gathered blocks are the row the down projection reads
+-                if (n > 1) for (0..2) |rank| try ops.copyCols(self.k, self.stream, s.rank_gather + rank * n * width * 2, width, s.rank_input + rank * width * 2, native.shared_width, width, n);
+-                input = if (n == 1) s.rank_gather else s.rank_input;
+-            }
+             // the whole expert's down goes straight into its slot (cuda_batch_side.down), as on the side stream
+             if (!native.split_shared) return @import("cuda_batch_side.zig").NS(S).down(self, self.stream, input, native, n);
++            const row_parallel = if (native.shared[2].native) |wd| wd.n == dims and wd.k == width else false;
++            if (row_parallel) {
++                // Row-parallel (.cols): no intermediate gather; each rank writes its full [n, dims] partial output into slot s.slots - 1.
++                try self.k.projectionMatmul(self.stream, input, width, n, native.shared[2], s.shared_out, s.native_part, .f32);
++                try ops.copyCols(self.k, self.stream, s.shared_out, dims * 2, s.y + (s.slots - 1) * dims * 4, s.slots * dims * 2, dims * 2, n);
++                return;
++            }
++            const c = self.m.collective orelse return error.TensorParallelUnavailable;
++            try c.gather(self.stream, input, s.rank_gather, n * width);
++            // one row: the ranks' gathered blocks are the row the down projection reads
++            if (n > 1) for (0..2) |rank| try ops.copyCols(self.k, self.stream, s.rank_gather + rank * n * width * 2, width, s.rank_input + rank * width * 2, native.shared_width, width, n);
++            input = if (n == 1) s.rank_gather else s.rank_input;
+             try self.k.projectionMatmul(self.stream, input, native.shared_width, n, native.shared[2], s.shared_out, s.native_part, .f32);
+             // Every routed slot and the peer's output columns stay at the zeros set before the expert launches.
+             try ops.copyCols(self.k, self.stream, s.shared_out, dims, s.y + (s.slots - 1) * dims * 4 + native.rank * dims * 2, s.slots * dims * 2, dims, n);
+diff --git a/zig/src/families/flashnext/cuda_split_lane.zig b/zig/src/families/flashnext/cuda_split_lane.zig
+index c5971babf..5d4203978 100644
+--- a/zig/src/families/flashnext/cuda_split_lane.zig
++++ b/zig/src/families/flashnext/cuda_split_lane.zig
+@@ -2,7 +2,8 @@ const flashnext_geom = @import("cuda_shape.zig");
+ 
+ pub fn NS(comptime S: flashnext_geom.Shape) type {
+     return struct {
+-        //! Exact output-column projections: gather BF16 heads, compute full dot products, then gather FP32 outputs.
++        //! Row-parallel (.cols: partial FP32 + all-reduce) or column-parallel (.rows: gather BF16 heads, gather FP32 outputs) out projections.
++        const cuda = @import("cuda");
+         const wt = @import("cuda_prompt_wt.zig").NS(S);
+         const ops = @import("cuda_batch_ops.zig").NS(S);
+         const Layer = @import("cuda_prompt_load.zig").NS(S).Layer;
+@@ -10,17 +11,24 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         const dims = wt.dims;
+         const out_sk = wt.out_sk;
+ 
+-        /// Write full FP32 output rows into part without adding partial products across ranks.
++        /// Write full FP32 output rows into part (row-parallel sum, or legacy column-parallel gathers).
+         pub fn out(self: anytype, x: u64, xs: u64, lw: *const Layer) !usize {
+             const s = self.s;
+             const n = self.rows;
+             const cut = lw.dense_cut orelse return self.lane(x, xs, lw.out, s.dummy, s.part, n, out_sk);
+             const native = lw.out.native orelse return error.UnexpectedTensor;
+             const c = self.m.collective orelse return error.TensorParallelUnavailable;
+-            if (n == 0 or n > s.cap or !lw.heads.eql(.half) or cut.width() != dims / 2 or
+-                cut.from != c.rank * (dims / 2) or native.n != dims / 2 or native.k != wt.out_k or
+-                native.sk != @import("cuda").qmmf.splitK(dims, wt.out_k)) return error.UnexpectedTensor;
++            if (n == 0 or n > s.cap or !lw.heads.eql(.half)) return error.UnexpectedTensor;
+             const width = lw.heads.valueDim();
++            if (native.n == dims and native.k == width and cut.width() == width) {
++                if (cut.from != c.rank * width or cuda.qmmf.slices(native) != cuda.qmmf.splitK(dims, width))
++                    return error.UnexpectedTensor;
++                try self.k.native_lane.matmulF32(self.stream, x, width, n, native, s.part, s.native_part);
++                try c.sum(self.stream, s.part, n * dims);
++                return 1;
++            }
++            if (cut.width() != dims / 2 or cut.from != c.rank * (dims / 2) or native.n != dims / 2 or
++                native.k != wt.out_k or native.sk != cuda.qmmf.splitK(dims, wt.out_k)) return error.UnexpectedTensor;
+             try c.gather(self.stream, x, s.rank_gather, n * width);
+             // one row: the ranks' gathered blocks are already the row, their outputs
+             const one = n == 1;
+diff --git a/zig/src/families/flashnext/cuda_split_lane_test.zig b/zig/src/families/flashnext/cuda_split_lane_test.zig
+index 44a3d970c..66f2454ad 100644
+--- a/zig/src/families/flashnext/cuda_split_lane_test.zig
++++ b/zig/src/families/flashnext/cuda_split_lane_test.zig
+@@ -25,6 +25,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         const prompt_id = 0x700;
+         const affine8_gemv_id = 0x800;
+         const affine8_fold_id = 0x801;
++        const k32_id = 0x900;
+         const x_at: u64 = 0x10_0000;
+         const part_at: u64 = 0x2000_0000;
+         const native_part_at: u64 = 0x4000_0000;
+@@ -53,7 +54,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     .f = id,
+                     .a = switch (id) {
+                         // x, y, part, m, n and k as n * 10^6 + k, and the row stride a qmmf tile reads
+-                        qmmf_id, prompt_id => .{ arg(u64, args, 0), arg(u64, args, 4), arg(u64, args, 5), arg(i32, args, 6), arg(i32, args, 7) * 1_000_000 + arg(i32, args, 8), arg(i32, args, 11) },
++                        qmmf_id, prompt_id, k32_id => .{ arg(u64, args, 0), arg(u64, args, 4), arg(u64, args, 5), arg(i32, args, 6), arg(i32, args, 7) * 1_000_000 + arg(i32, args, 8), arg(i32, args, 11) },
+                         strided_id => .{ arg(u64, args, 0), arg(u64, args, 3), arg(i32, args, 4), arg(i32, args, 5) * 1_000_000 + arg(i32, args, 6), arg(i32, args, 10), arg(i32, args, 8) },
+                         copy_id => .{ arg(u64, args, 0), arg(i64, args, 1), arg(u64, args, 2), arg(i64, args, 3), arg(i32, args, 4), 0 },
+                         reduce_id => .{ arg(u64, args, 0), arg(u64, args, 1), arg(i64, args, 2), arg(i32, args, 3), 0, 0 },
+@@ -172,6 +173,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 lw.dense_cut = cut;
+                 return lw;
+             }
++
++            fn rowLayer(r: *Rig, cut: Cut, pinned: bool) Layer {
++                const z: cuda.DeviceBuffer = .{ .d = &r.d, .ptr = 0, .len = 0 };
++                var lw: Layer = undefined;
++                lw.heads = .half;
++                lw.out = .{ .w = z, .s = z, .b = z, .n = dims, .k = out_k / 2, .native = cuda.modelopt.bf16Weight(0x2000, dims, out_k / 2) };
++                if (pinned) lw.out.native = cuda.qmmf.pinned(lw.out.native.?, cuda.qmmf.splitK(dims, out_k / 2)) catch unreachable;
++                lw.dense_cut = cut;
++                return lw;
++            }
+         };
+ 
+         fn recorded() []const Call {
+@@ -382,5 +393,93 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             native.shared[2].affine8.?.n = dims / 2;
+             try std.testing.expectError(error.UnexpectedTensor, @import("cuda_batch_side.zig").NS(S).down(&self, self.stream, r.s.shared_act, &native, 1));
+         }
++
++        test "row-parallel split out lane runs local matmulF32 and one FP32 all-reduce with zero gather or copyCols" {
++            if (builtin.os.tag == .windows) return error.SkipZigTest;
++            var r: Rig = undefined;
++            try r.init();
++            defer r.deinit();
++            for ([_]usize{ 1, 4, 17, 64, 256 }) |n| for (0..2) |rank| for ([_]bool{ false, true }) |pinned| {
++                r.c.rank = rank;
++                const cut = try Cut.init(out_k, 2, rank);
++                const lw = r.rowLayer(cut, pinned);
++                var p = r.pass(n, true);
++                Rec.n = 0;
++                try std.testing.expectEqual(@as(usize, 1), try split_lane.out(&p, x_at, 0x20, &lw));
++                const calls = recorded();
++                const width = out_k / 2;
++                const has_reduce = n < cuda.qmmf.fused_rows;
++                try std.testing.expectEqual(@as(usize, if (has_reduce) 3 else 2), calls.len);
++                const q = calls[0];
++                try std.testing.expectEqual(qmmf_id, q.f);
++                try std.testing.expectEqual(@as(i64, @intCast(x_at)), q.a[0]);
++                try std.testing.expectEqual(@as(i64, @intCast(part_at)), q.a[1]);
++                try std.testing.expectEqual(@as(i64, @intCast(n)), q.a[3]);
++                try std.testing.expectEqual(@as(i64, @intCast(dims * 1_000_000 + width)), q.a[4]);
++                try std.testing.expectEqual(@as(i64, @intCast(width)), q.a[5]);
++                if (has_reduce) try std.testing.expectEqual(reduce_id, calls[1].f);
++                const sum_call = calls[calls.len - 1];
++                try std.testing.expectEqual(Call{ .kind = .sum, .a = .{ @intCast(part_at), @intCast(part_at), @intCast(n * dims), @backingInt(nccl.DataType.f32), @backingInt(nccl.RedOp.sum), 0 } }, sum_call);
++                for (calls) |c| try std.testing.expect(c.kind != .gather and c.kind != .memset and c.f != copy_id);
++            };
++            r.c.rank = 0;
++            const bad_cut = r.rowLayer(try Cut.init(out_k, 2, 1), false);
++            var p = r.pass(4, true);
++            try std.testing.expectError(error.UnexpectedTensor, split_lane.out(&p, x_at, 0x20, &bad_cut));
++            var bad_sk = r.rowLayer(try Cut.init(out_k, 2, 0), false);
++            bad_sk.out.native = try cuda.qmmf.pinned(bad_sk.out.native.?, 1);
++            try std.testing.expectError(error.UnexpectedTensor, split_lane.out(&p, x_at, 0x20, &bad_sk));
++        }
++
++        test "row-parallel shared expert skips gather and copies full dims partial FP32 rows into slot s.slots - 1" {
++            if (builtin.os.tag == .windows) return error.SkipZigTest;
++            var r: Rig = undefined;
++            try r.init();
++            defer r.deinit();
++            var glue: SharedGlue = .{};
++            r.s.mixed = x_at;
++            r.s.shared_gate = 0x9000_0000;
++            r.s.shared_up = 0x9100_0000;
++            r.s.shared_act = 0x9200_0000;
++            r.s.shared_out = 0x9300_0000;
++            r.s.y = 0x9400_0000;
++            r.k.native_lane.prompt = @splat(@splat(cuda.Function{ .d = &r.d, .handle = @ptrFromInt(prompt_id) }));
++            r.k.native_lane.prompt_k32 = .{ .{ .d = &r.d, .handle = @ptrFromInt(k32_id) }, .{ .d = &r.d, .handle = @ptrFromInt(k32_id) } };
++            const Self = struct {
++                k: *parts.Kernels,
++                s: *parts.Scratch,
++                m: parts.Model,
++                stream: cuda.Stream,
++                tri: struct { own: ?*SharedGlue },
++            };
++            for ([_]usize{ wt.moe_w, 2 * wt.moe_w }) |shared_w| for ([_]usize{ 1, 64, 512 }) |n| for (0..2) |rank| {
++                r.c.rank = rank;
++                var native: @import("cuda_mixed_experts.zig").NS(S).Owned = undefined;
++                native.rank = rank;
++                native.split_shared = true;
++                native.shared_width = shared_w;
++                const width = shared_w / 2;
++                native.shared[0].native = cuda.modelopt.bf16Weight(0x2000, width, dims);
++                native.shared[1].native = cuda.modelopt.bf16Weight(0x2000, width, dims);
++                native.shared[2].native = cuda.modelopt.bf16Weight(0x2000, dims, width);
++                for (0..3) |i| native.shared[i].affine8 = null;
++                var self: Self = .{ .k = &r.k, .s = &r.s, .m = r.pass(n, true).m, .stream = .{ .d = &r.d, .handle = null }, .tri = .{ .own = &glue } };
++                Rec.n = 0;
++                try @import("cuda_shared_split.zig").NS(S).run(&self, &native, n);
++                const calls = recorded();
++                const down = calls[calls.len - 2];
++                const copy = calls[calls.len - 1];
++                const want_down_id: usize = if (n >= cuda.qmmf.prompt_rows) k32_id else qmmf_id;
++                try std.testing.expectEqual(want_down_id, down.f);
++                try std.testing.expectEqual(@as(i64, @intCast(r.s.shared_act)), down.a[0]);
++                try std.testing.expectEqual(@as(i64, @intCast(r.s.shared_out)), down.a[1]);
++                try std.testing.expectEqual(@as(i64, @intCast(dims * 1_000_000 + width)), down.a[4]);
++                try std.testing.expectEqual(@as(i64, @intCast(width)), down.a[5]);
++                try std.testing.expectEqual(copy_id, copy.f);
++                try std.testing.expectEqualSlices(i64, &.{ @intCast(r.s.shared_out), dims * 2, @intCast(r.s.y + (wt.slots - 1) * dims * 4), wt.slots * dims * 2, dims * 2, 0 }, &copy.a);
++                for (calls) |c| try std.testing.expect(c.kind != .gather and c.kind != .sum and c.f != strided_id);
++                for (calls[0 .. calls.len - 1]) |c| try std.testing.expect(c.f != copy_id);
++            };
++        }
+     };
+ }
+diff --git a/zig/src/families/flashnext/cuda_tfq3.zig b/zig/src/families/flashnext/cuda_tfq3.zig
+index 0743e36ee..7056b3baa 100644
+--- a/zig/src/families/flashnext/cuda_tfq3.zig
++++ b/zig/src/families/flashnext/cuda_tfq3.zig
+@@ -260,9 +260,23 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             world: usize,
+             rank: usize,
+             split_shared: bool,
++        ) !mixed.Owned {
++            return loadMixedRankSplit(gpa, d, store, mlp_root, tffpw_path, expected_layer, world, rank, split_shared, false);
++        }
++
++        pub fn loadMixedRankSplit(
++            gpa: std.mem.Allocator,
++            d: *cuda.Driver,
++            store: *wt.Store,
++            mlp_root: []const u8,
++            tffpw_path: []const u8,
++            expected_layer: ?u32,
++            world: usize,
++            rank: usize,
++            split_shared: bool,
++            row_parallel: bool,
+         ) !mixed.Owned {
+             const tp = cuda.tfq3_format.tfq_tp;
+-            const routed = @import("cuda_modelopt_experts.zig").NS(S);
+             const projections = @import("cuda_projection_load.zig").NS(S);
+             const range = try tp.computeExpertRange(wt.experts_n, @intCast(world), @intCast(rank));
+             const is_tfq5 = std.mem.endsWith(u8, tffpw_path, ".tffp5");
+@@ -300,10 +314,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             if (rank == 0 or split_shared) {
+                 for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, geometry.projections, 0..) |name, shape, i| {
+                     const key = try std.fmt.bufPrint(&buf, "{s}.shared_expert.{s}", .{ mlp_root, name });
+-                    shared[i] = if (split_shared)
+-                        try projections.loadCut(gpa, d, store, key, shape[0], shape[1], try routed.Cut.init(shape[0], world, rank), .rows)
+-                    else
+-                        try loadNativeShared(gpa, d, store, key, shape[0], shape[1]);
++                    if (split_shared) {
++                        const sc = try mixed.sharedCut(shape[0], shape[1], world, rank, i == 2, row_parallel);
++                        shared[i] = try projections.loadCut(gpa, d, store, key, shape[0], shape[1], sc.cut, sc.axis);
++                    } else {
++                        shared[i] = try loadNativeShared(gpa, d, store, key, shape[0], shape[1]);
++                    }
+                     if (!shared[i].isNative()) return error.UnsupportedQuantization;
+                 }
+             }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 36b908f91..56167523f 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -310,6 +310,8 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_DECODE_GRAPH", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_GRAPH_TAIL", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 runs a lone verify's tail copies and greedy row best in its window graph; default 0)" },
+     .{ .name = "TF_FLASHNEXT_SPLIT_DENSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_LOCAL_MOE_SUM", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_ROW_PARALLEL", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_SHARD_HEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_FUSED_SPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_PENALTIES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1; CUDA lanes: presence_penalty and frequency_penalty served; 0 refuses them as before)" },
+diff --git a/zig/src/platform/environment_flashnext_test.zig b/zig/src/platform/environment_flashnext_test.zig
+index 11b156bc5..68dc8b716 100644
+--- a/zig/src/platform/environment_flashnext_test.zig
++++ b/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 70 settings: 48 switches, 12 integers, 3 reals, 7 structured" {
++test "Flash Next strict env: the table holds all 72 settings: 50 switches, 12 integers, 3 reals, 7 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 48, 12, 3, 7 }, counts);
++    try t.expectEqual([4]usize{ 50, 12, 3, 7 }, counts);
+ }
+ 
+ test "Flash Next strict env: FACT_ROWS takes exactly 0, 64 or 128 and refuses any other row count by name" {
+@@ -86,6 +86,8 @@ test "Flash Next strict env: the dense split, head shard and fused read-out swit
+     const Switch = struct { name: [:0]const u8, default: bool };
+     for ([_]Switch{
+         .{ .name = "TF_FLASHNEXT_SPLIT_DENSE", .default = true },
++        .{ .name = "TF_FLASHNEXT_LOCAL_MOE_SUM", .default = true },
++        .{ .name = "TF_FLASHNEXT_ROW_PARALLEL", .default = true },
+         .{ .name = "TF_FLASHNEXT_SHARD_HEAD", .default = false },
+         .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .default = true },
+         .{ .name = "TF_FLASHNEXT_HIP_TAIL_GRAPH", .default = false },
+-- 
+2.43.0
+
