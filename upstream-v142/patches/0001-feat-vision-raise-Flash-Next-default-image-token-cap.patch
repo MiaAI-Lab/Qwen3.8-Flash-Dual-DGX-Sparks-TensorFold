@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qwen38-tp2 <qwen38-tp2@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:28:58 +0100
+Subject: [PATCH 01/10] feat(vision): raise Flash Next default image-token cap
+ to 16384
+
+---
+ zig/src/vision/qwen_cuda_media.zig | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/vision/qwen_cuda_media.zig b/zig/src/vision/qwen_cuda_media.zig
+index 612aa3949..4605ab2e6 100644
+--- a/zig/src/vision/qwen_cuda_media.zig
++++ b/zig/src/vision/qwen_cuda_media.zig
+@@ -4,9 +4,9 @@ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const vision = @import("qwen_cuda.zig");
+ /// A request's images, and its videos when the family reads them (0 videos: images only).
+-pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4, video_tokens: u32 = 0, max_videos: u32 = 0, max_frames: u32 = 0 };
++pub const Limits = struct { image_tokens: u32 = 16384, max_images: u32 = 4, video_tokens: u32 = 0, max_videos: u32 = 0, max_frames: u32 = 0 };
+ pub fn checkLimits(l: Limits) !void {
+-    if (l.image_tokens == 0 or l.image_tokens > 4096 or l.max_images == 0 or l.max_images > 64)
++    if (l.image_tokens == 0 or l.image_tokens > 16384 or l.max_images == 0 or l.max_images > 64)
+         return error.BadImageLimits;
+     if (l.video_tokens > 262144 or l.max_videos > 16 or l.max_frames > @import("core").qwen_vl.video.max_frames)
+         return error.BadImageLimits;
+@@ -225,7 +225,7 @@ test "an image plan bounds its grids, counts and limits, and lays out interleave
+     try std.testing.expectError(error.BadImagePlaceholders, Plan.init(a, 5, &.{.{ .at = 2, .gh = 4, .gw = 4 }}, .{}));
+     try std.testing.expectError(error.BadImageCount, Plan.init(a, 20, &.{ .{ .at = 2, .gh = 2, .gw = 2 }, .{ .at = 8, .gh = 2, .gw = 2 } }, .{ .max_images = 1 }));
+     try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .max_images = 65 }));
+-    try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .image_tokens = 4097 }));
++    try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .image_tokens = 16385 }));
+ }
+ 
+ test "placeholders take video pairs beside images within each kind's limits, and refuse videos when they are off" {
+-- 
+2.43.0
+

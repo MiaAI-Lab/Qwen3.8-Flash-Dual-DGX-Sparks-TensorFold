@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qwen38-tp2 <qwen38-tp2@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:28:59 +0100
+Subject: [PATCH 07/10] feat(flashnext): unlock RoCE-backed decode and window
+ graphs with TP=2 dense split
+
+---
+ .../families/flashnext/cuda_collective.zig    |  7 +++
+ zig/src/families/flashnext/cuda_lanes.zig     |  1 +
+ .../families/flashnext/cuda_lanes_explain.zig |  2 +-
+ .../families/flashnext/cuda_lanes_load.zig    | 18 +++++++-
+ .../flashnext/cuda_lanes_restore_test.zig     |  6 +++
+ zig/src/families/flashnext/cuda_prompt.zig    |  2 +-
+ .../flashnext/cuda_prompt_windows.zig         | 43 +++++++++++++++++--
+ .../families/flashnext/cuda_rank_engine.zig   |  2 +
+ 8 files changed, 73 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_collective.zig b/zig/src/families/flashnext/cuda_collective.zig
+index d6dd0e03c..4bd3b30a6 100644
+--- a/zig/src/families/flashnext/cuda_collective.zig
++++ b/zig/src/families/flashnext/cuda_collective.zig
+@@ -25,8 +25,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             world: usize = 2,
+             failed: bool = false,
+             round_graph: ?*@import("cuda_round_graph.zig").NS(S).Cache = null,
++            window_graphs: ?WindowGraphs = null,
+             roce: ?*cuda.roce.Gather = null,
+ 
++            pub const WindowGraphs = struct { graphs: *@import("cuda_window_graph.zig").NS(S).Graphs, gpa: std.mem.Allocator };
++
+             /// `link` has completed the source/settings handshake; it stays owned by the caller.
+             pub fn init(link: wire.Link, rank: usize, timeout_ms: u64) !Collective {
+                 if (rank > 1 or timeout_ms == 0) return error.BadRank;
+@@ -57,6 +60,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     c.round_graph = null;
+                     graph.clear();
+                 }
++                if (c.window_graphs) |wg| {
++                    c.window_graphs = null;
++                    wg.graphs.clear(wg.gpa);
++                }
+                 if (c.comm) |comm| {
+                     _ = c.api.ncclCommAbort(comm);
+                     c.comm = null;
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 977faeaca..825fc2d05 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -386,6 +386,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
+             own.lanes.deinit(own.gpa);
+             own.parts.deinit(own.gpa);
+             own.engine.round_graph.clear();
++            own.engine.graphs.clear(own.gpa);
+             own.pens.deinit(own.gpa);
+             own.logits.free();
+             if (own.dflash) |df| df.deinit();
+diff --git a/zig/src/families/flashnext/cuda_lanes_explain.zig b/zig/src/families/flashnext/cuda_lanes_explain.zig
+index 757257dfd..680e51080 100644
+--- a/zig/src/families/flashnext/cuda_lanes_explain.zig
++++ b/zig/src/families/flashnext/cuda_lanes_explain.zig
+@@ -39,7 +39,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 error.FlashNextShareWithDrafter => "TF_KV_SHARE keeps no --drafter (DFlash2) state with a Flash Next prompt: unset it, or serve without --drafter",
+                 error.KeptStateMismatch => "the prompt store's kept state did not match where its plan resumed this prompt: retry the request",
+                 error.UnsupportedCheckpoint => "the checkpoint differs from the supported Flash Next CUDA layout; the log names its config field",
+-                error.DecodeGraphWithDenseSplit => "TF_FLASHNEXT_DECODE_GRAPH is not qualified with the dense split: unset it or set TF_FLASHNEXT_SPLIT_DENSE=0",
++                error.DecodeGraphWithDenseSplit => "TF_FLASHNEXT_DECODE_GRAPH with the dense split requires direct RoCE: unset TF_ROCE=0 or TF_FLASHNEXT_DECODE_GRAPH, or set TF_FLASHNEXT_SPLIT_DENSE=0",
+                 error.RankDisconnected, error.RankTimeout, error.RemoteRank, error.BadRankFrame => "a tensor-parallel rank failed; restart both ranks from the same checkpoint before retrying",
+                 else => @import("cuda_images.zig").NS(S).Vision.explain(err),
+                 error.PocketOfAnotherSize => "a lesson's pocket is wider than the layer's loaded one: restart the server on the folder",
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 011317192..46151bc97 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -55,8 +55,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             }
+             if (o.tp != 1 and mode != .modelopt and mode != .tfq3 and mode != .exl3) return error.FlashNextRanksNeedModelopt;
+             if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
+-            // decode graph captures each layer collective; dense split adds its own until qualified later
+-            if (@import("cuda_round_graph.zig").NS(S).enabled() and try @import("cuda_dense_split.zig").NS(S).appliesDir(gpa, io, dir, o.tp)) return error.DecodeGraphWithDenseSplit;
++            // the decode graph captures each layer's collectives; with dense_split it requires direct RoCE (unless TF_ROCE=0)
++            if (!allowsDenseSplit(@import("cuda_round_graph.zig").NS(S).enabled(), try @import("cuda_dense_split.zig").NS(S).appliesDir(gpa, io, dir, o.tp), cuda.roce.wanted(o.tp))) return error.DecodeGraphWithDenseSplit;
+             if (o.slide and (mode != .affine or o.tp != 1)) return error.UnsupportedLearningFormat;
+             if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
+             // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
+@@ -280,5 +280,19 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 }
+             };
+         }
++
++        /// Decode graphs with dense_split require direct RoCE at TP=2 (TF_ROCE=0 keeps the refusal).
++        pub fn allowsDenseSplit(decode_graph: bool, dense_split: bool, roce_wanted: bool) bool {
++            return !decode_graph or !dense_split or roce_wanted;
++        }
++
++        test "dense split: DecodeGraphWithDenseSplit refuses TF_ROCE=0 and allows TF_ROCE=1 / default" {
++            const t = std.testing;
++            try t.expect(allowsDenseSplit(false, true, false));
++            try t.expect(allowsDenseSplit(true, false, false));
++            try t.expect(!allowsDenseSplit(true, true, cuda.roce.asked(2, "0")));
++            try t.expect(allowsDenseSplit(true, true, cuda.roce.asked(2, "1")));
++            try t.expect(allowsDenseSplit(true, true, cuda.roce.asked(2, null)));
++        }
+     };
+ }
+diff --git a/zig/src/families/flashnext/cuda_lanes_restore_test.zig b/zig/src/families/flashnext/cuda_lanes_restore_test.zig
+index e6b16105a..dc2b554af 100644
+--- a/zig/src/families/flashnext/cuda_lanes_restore_test.zig
++++ b/zig/src/families/flashnext/cuda_lanes_restore_test.zig
+@@ -66,6 +66,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             engine.eos = 7;
+             engine.chunk = 16;
+             engine.round_graph = .{};
++            engine.graphs = .{};
+             engine.heads = .full;
+             engine.loop = null;
+             engine.carve = null;
+@@ -86,6 +87,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             var rank: ranks.Session = .{ .gpa = a, .rank = 0, .link = .{ .fd = pair[0] }, .collective = undefined, .engine = &engine };
+             rank.collective.failed = false;
+             rank.collective.round_graph = null;
++            rank.collective.window_graphs = null;
+             rank.collective.roce = null;
+             var ids = [_]u32{1};
+             var head: mtp.Head = undefined;
+@@ -164,6 +166,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             engine.loop = null;
+             engine.kv = .bf16;
+             engine.round_graph = .{};
++            engine.graphs = .{};
+             engine.carve = null;
+             var pair: [2]std.posix.socket_t = undefined;
+             if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
+@@ -179,6 +182,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             var rank: ranks.Session = .{ .gpa = a, .rank = 1, .link = .{ .fd = pair[0] }, .collective = undefined, .engine = &engine, .drafting = true };
+             rank.collective.failed = false;
+             rank.collective.round_graph = null;
++            rank.collective.window_graphs = null;
+             rank.collective.roce = null;
+             rank.collective.comm = null;
+             defer rank.seqs.deinit(a);
+@@ -295,6 +299,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     engine.eos = 7;
+                     engine.chunk = 16;
+                     engine.round_graph = .{};
++                    engine.graphs = .{};
+                     engine.heads = .half;
+                     engine.kv = .fp8;
+                     engine.loop = null;
+@@ -314,6 +319,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     var rank: ranks.Session = .{ .gpa = a, .rank = 0, .link = .{ .fd = pair[0] }, .collective = undefined, .engine = &engine };
+                     rank.collective.failed = false;
+                     rank.collective.round_graph = null;
++                    rank.collective.window_graphs = null;
+                     var q = try engine.newSeq(64);
+                     defer q.deinit(a);
+                     q.rank_id = 1;
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 6b36f3ece..385fa25ea 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -481,7 +481,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 const has_media = for (seqs) |q| {
+                     if (q.media != null) break true;
+                 } else false;
+-                if (e.prof == null and e.collective != null and round_graph.enabled() and !has_media and e.layers[0].dense_cut == null) {
++                if (e.prof == null and e.collective != null and round_graph.enabled() and !has_media and (e.layers[0].dense_cut == null or e.collective.?.roce != null)) {
+                     const key = try round_graph.Key.init(seqs, s.ids, scores, out);
+                     e.collective.?.round_graph = &e.round_graph;
+                     try e.round_graph.run(key, &p, ids);
+diff --git a/zig/src/families/flashnext/cuda_prompt_windows.zig b/zig/src/families/flashnext/cuda_prompt_windows.zig
+index 8cf4e1a2c..a6f70219a 100644
+--- a/zig/src/families/flashnext/cuda_prompt_windows.zig
++++ b/zig/src/families/flashnext/cuda_prompt_windows.zig
+@@ -15,10 +15,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         const Engine = prompt.Engine;
+         const Seq = prompt.Seq;
+ 
+-        /// A drafted window on one GPU as a graph; true once run.
++        /// Window graphs run on one GPU, or at TP=2 when RoCE is active and decode graphs are enabled.
++        pub fn collectiveGraphsOk(e: *const Engine) bool {
++            const c = e.collective orelse return true;
++            return c.roce != null and @import("cuda_round_graph.zig").NS(S).enabled();
++        }
++
++        /// A drafted window as a graph; true once run.
+         pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *Seq, ids: []const u32, hooks: batch.Hooks) !bool {
+             if (!window_graph.enabled() or hooks.logits != .all or hooks.host_logits or hooks.moe_add != null) return false;
+-            if (ids.len > @import("cuda_mtp.zig").NS(S).max_rows or ids.len > p.s.cap or e.collective != null or seq.media != null or p.m.pocket != null) return false;
++            if (ids.len > @import("cuda_mtp.zig").NS(S).max_rows or ids.len > p.s.cap or !collectiveGraphsOk(e) or seq.media != null or p.m.pocket != null) return false;
++            if (e.collective) |c| c.window_graphs = .{ .graphs = &e.graphs, .gpa = e.gpa };
+             // --loop-adapter: scratch and extra pass Keeps (spare states, logs) join key (cuda_loop_graphs.zig)
+             if (e.loop != null and !loop_graphs.graphsOn()) return false;
+             var key = window_graph.Key.init(seq, seq.fed, ids.len, p.s, p.seq.scores, @intFromPtr(p.m.layers.ptr), hooks);
+@@ -90,8 +97,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             const media = for (wins) |w| {
+                 if (w.seq.media != null) break true;
+             } else false;
+-            if (window_graph.enabled() and reads == .none and p.m.pocket == null and e.collective == null and !media and (e.loop == null or loop_graphs.graphsOn())) {
+-                // on one GPU: staged, then the pass as a graph keyed by every lane's buffers
++            if (window_graph.enabled() and reads == .none and p.m.pocket == null and collectiveGraphsOk(e) and !media and (e.loop == null or loop_graphs.graphsOn())) {
++                // staged, then the pass as a graph keyed by every lane's buffers
++                if (e.collective) |c| c.window_graphs = .{ .graphs = &e.graphs, .gpa = e.gpa };
+                 const attn = @import("cuda_batch_lanes.zig").NS(S).useAttn(&p, ids.len);
+                 var key = window_graph.SharedKey.initTaps(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, taps);
+                 if (e.loop) |lp| {
+@@ -115,5 +123,32 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 w.seq.fed += w.ids.len;
+             }
+         }
++
++        test "rank graphs: collectiveGraphsOk enables window graphs only with RoCE and TF_FLASHNEXT_DECODE_GRAPH=1" {
++            const t = std.testing;
++            const env = @import("sys").env;
++            const prev = std.c.getenv("TF_FLASHNEXT_DECODE_GRAPH");
++            defer {
++                if (prev) |v| _ = env.setenv("TF_FLASHNEXT_DECODE_GRAPH", v, 1) else _ = env.unsetenv("TF_FLASHNEXT_DECODE_GRAPH");
++            }
++
++            var e: Engine = undefined;
++            e.collective = null;
++            try t.expect(collectiveGraphsOk(&e));
++
++            var c: @import("cuda_collective.zig").NS(S).Collective = undefined;
++            c.roce = null;
++            e.collective = &c;
++            _ = env.setenv("TF_FLASHNEXT_DECODE_GRAPH", "1", 1);
++            try t.expect(!collectiveGraphsOk(&e));
++
++            var g: cuda.roce.Gather = undefined;
++            c.roce = &g;
++            _ = env.setenv("TF_FLASHNEXT_DECODE_GRAPH", "0", 1);
++            try t.expect(!collectiveGraphsOk(&e));
++
++            _ = env.setenv("TF_FLASHNEXT_DECODE_GRAPH", "1", 1);
++            try t.expect(collectiveGraphsOk(&e));
++        }
+     };
+ }
+diff --git a/zig/src/families/flashnext/cuda_rank_engine.zig b/zig/src/families/flashnext/cuda_rank_engine.zig
+index 80a421515..cb64ee7bd 100644
+--- a/zig/src/families/flashnext/cuda_rank_engine.zig
++++ b/zig/src/families/flashnext/cuda_rank_engine.zig
+@@ -201,6 +201,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+ 
+             pub fn drop(s: *Session, q: *prompt.Seq) void {
+                 s.engine.round_graph.clear();
++                s.engine.graphs.clear(s.gpa);
+                 if (!s.stopped) {
+                     const h = s.command(.{ .kind = .drop_seq, .object = q.rank_id }, &.{}) catch {
+                         s.poison();
+@@ -387,6 +388,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     },
+                     .drop_seq => {
+                         s.engine.round_graph.clear();
++                        s.engine.graphs.clear(s.gpa);
+                         if (s.windows.fetchRemove(h.object)) |entry| {
+                             var d = entry.value;
+                             d.deinit();
+-- 
+2.43.0
+
